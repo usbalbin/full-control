@@ -58,7 +58,12 @@ fn default_roles(peripheral: &str) -> Vec<&'static str> {
     }
 }
 
-pub fn show(ui: &mut egui::Ui, raw: &'static RawMcuData, design: &mut H523Design) {
+pub fn show(
+    ui: &mut egui::Ui,
+    raw: &'static RawMcuData,
+    design: &mut H523Design,
+    ledger: &crate::pin_ledger::PinLedger,
+) {
     let problems = design.validate(raw);
     let mut action: Option<Action> = None;
 
@@ -153,18 +158,24 @@ pub fn show(ui: &mut egui::Ui, raw: &'static RawMcuData, design: &mut H523Design
                                             });
                                         }
                                         for pin in pins_for(raw, SignalId { peripheral: peri, role }) {
-                                            let other = design
+                                            let own = design
                                                 .occupant_of(pin)
-                                                .filter(|o| *o != (u.peripheral.as_str(), role));
-                                            let label = match other {
-                                                Some((per, ro)) => {
-                                                    format!("{} · used by {per} {ro}", pin.name())
-                                                }
+                                                .filter(|o| *o != (u.peripheral.as_str(), role))
+                                                .map(|(per, ro)| format!("{per} {ro}"));
+                                            // Also respect a pin the front-end planner committed.
+                                            let taken = own.or_else(|| {
+                                                ledger
+                                                    .owner_of(pin)
+                                                    .filter(|o| o.source == crate::pin_ledger::Source::FrontEnd)
+                                                    .map(|o| o.label())
+                                            });
+                                            let label = match &taken {
+                                                Some(o) => format!("{} · used by {o}", pin.name()),
                                                 None => pin.name(),
                                             };
                                             if ui
                                                 .add_enabled(
-                                                    other.is_none(),
+                                                    taken.is_none(),
                                                     egui::Button::selectable(cur == Some(pin), label),
                                                 )
                                                 .clicked()

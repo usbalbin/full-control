@@ -1309,7 +1309,13 @@ impl eframe::App for PeriPlannerApp {
         // `&self` borrow ends here, leaving the design models free to mutate below.
         let ledger: crate::pin_ledger::PinLedger = if matches!(
             self.view,
-            ViewMode::FrontEnd | ViewMode::Package | ViewMode::Comms | ViewMode::Timers | ViewMode::Converter
+            ViewMode::FrontEnd
+                | ViewMode::Package
+                | ViewMode::Comms
+                | ViewMode::Timers
+                | ViewMode::Converter
+                | ViewMode::Peripherals
+                | ViewMode::AfTable
         ) {
             // Each committed pin → the exact (peripheral, role) the front-end placed
             // there, so the ledger tags FrontEnd by the (pin, signal) PAIR — not by
@@ -1371,7 +1377,7 @@ impl eframe::App for PeriPlannerApp {
             let design = self.active.asset_designs.entry(key.clone()).or_default();
             let mut open: Option<String> = None;
             egui::CentralPanel::default().show(ctx, |ui| match view {
-                ViewMode::Peripherals => crate::peripherals_view::show(ui, desc.raw, design),
+                ViewMode::Peripherals => crate::peripherals_view::show(ui, desc.raw, design, &ledger),
                 ViewMode::Package => crate::pin_map_view::show(
                     ui,
                     desc.raw,
@@ -1380,7 +1386,7 @@ impl eframe::App for PeriPlannerApp {
                     pin_map_pick,
                     &ledger,
                 ),
-                ViewMode::AfTable => crate::af_view::show(ui, desc.raw, af_filter, Some(design)),
+                ViewMode::AfTable => crate::af_view::show(ui, desc.raw, af_filter, Some(design), &ledger),
                 ViewMode::Analog => crate::analog_view::show(
                     ui,
                     desc.raw,
@@ -1476,10 +1482,10 @@ impl eframe::App for PeriPlannerApp {
             egui::CentralPanel::default().show(ctx, |ui| {
                 match view {
                     ViewMode::AfTable => {
-                        crate::af_view::show(ui, descriptor.raw, af_filter, Some(h523));
+                        crate::af_view::show(ui, descriptor.raw, af_filter, Some(h523), &ledger);
                     }
                     ViewMode::Peripherals => {
-                        crate::peripherals_view::show(ui, descriptor.raw, h523);
+                        crate::peripherals_view::show(ui, descriptor.raw, h523, &ledger);
                     }
                     ViewMode::Package => {
                         crate::pin_map_view::show(
@@ -1673,12 +1679,20 @@ impl eframe::App for PeriPlannerApp {
                                             pending_clear_pin = Some(*s);
                                         }
                                         for p in &all_cands {
-                                            let taken_by_other = !cands.contains(p)
-                                                && Some(*p) != current;
-                                            let label = if taken_by_other {
-                                                format!("{} (taken)", p.name())
-                                            } else {
-                                                p.name()
+                                            // Respect a front-end-committed pin (shared
+                                            // ledger — populated on the pin-placement
+                                            // tabs). Own-design taken-ness stays `cands`.
+                                            let pid = crate::mcu_pinout::PinId { port: p.port, num: p.num };
+                                            let fe = ledger.owner_of(pid).filter(|o| {
+                                                o.source == crate::pin_ledger::Source::FrontEnd
+                                                    && Some(*p) != current
+                                            });
+                                            let taken_by_other = fe.is_some()
+                                                || (!cands.contains(p) && Some(*p) != current);
+                                            let label = match fe {
+                                                Some(o) => format!("{} — used by {}", p.name(), o.label()),
+                                                None if taken_by_other => format!("{} (taken)", p.name()),
+                                                None => p.name(),
                                             };
                                             if ui
                                                 .add_enabled(
@@ -2289,7 +2303,7 @@ impl eframe::App for PeriPlannerApp {
                     // G474 path doesn't expose the lock UI yet — pin
                     // locking flows through the existing pin_assignments
                     // map on `Design`. Pass None.
-                    crate::af_view::show(ui, self.active.package.descriptor().raw, &mut self.af_filter, None);
+                    crate::af_view::show(ui, self.active.package.descriptor().raw, &mut self.af_filter, None, &ledger);
                 }
                 ViewMode::Analog => {
                     crate::analog_view::show(

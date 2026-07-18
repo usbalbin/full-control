@@ -22,6 +22,7 @@ pub fn show(
     raw: &'static RawMcuData,
     filter: &mut AfFilter,
     design: Option<&mut H523Design>,
+    ledger: &crate::pin_ledger::PinLedger,
 ) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(format!("{} — pin / AF table", raw.name)).strong());
@@ -173,14 +174,21 @@ pub fn show(
                         }
                     } else {
                         let other_signal_pin = sig_locked;
-                        let label = match (other_signal_pin, pin_taken_by) {
-                            (Some(p), _) if p != r.pin => format!("(at {})", p.name()),
-                            (_, Some((per, role))) =>
+                        // A pin the front-end planner committed (shared ledger) is
+                        // off-limits here too — consistent with the other lock UIs.
+                        let fe = ledger
+                            .owner_of(r.pin)
+                            .filter(|o| o.source == crate::pin_ledger::Source::FrontEnd);
+                        let label = match (other_signal_pin, pin_taken_by, fe) {
+                            (Some(p), _, _) if p != r.pin => format!("(at {})", p.name()),
+                            (_, Some((per, role)), _) =>
                                 format!("(used by {} {})", per, role),
+                            (_, _, Some(o)) => format!("(used by {})", o.label()),
                             _ => "lock".to_string(),
                         };
-                        let enabled = pin_taken_by.is_none() || pin_taken_by ==
-                            Some((r.signal.peripheral, r.signal.role));
+                        let enabled = (pin_taken_by.is_none()
+                            || pin_taken_by == Some((r.signal.peripheral, r.signal.role)))
+                            && fe.is_none();
                         if ui.add_enabled(enabled, egui::Button::new(label).small()).clicked() {
                             pending = Some(LockAction::Lock {
                                 peripheral: r.signal.peripheral.to_string(),
