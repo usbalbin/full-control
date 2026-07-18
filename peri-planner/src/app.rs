@@ -1210,15 +1210,22 @@ impl eframe::App for PeriPlannerApp {
             }
         }
 
-        // Pins the rest of the active design already commits — the front-end
-        // planner respects these (computed once here, only when that view is up, so
-        // the per-family lowering isn't paid on other tabs). Owned Vec: the &self
-        // borrow ends immediately, leaving the design models free to mutate below.
+        // Pins the rest of the active design commits — the Front-end planner respects
+        // these (plans around them). Computed only on that tab; owned Vec so the
+        // &self borrow ends here, leaving the design models free to mutate below.
         let allocated: Vec<(crate::mcu_pinout::PinId, String)> =
             if self.view == ViewMode::FrontEnd { self.active.allocated_pins() } else { Vec::new() };
         // The front-end's own committed allocations (drives its frozen view).
         let fe_applied: Vec<(crate::mcu_pinout::PinId, String, String)> =
             if self.view == ViewMode::FrontEnd { self.active.frontend_applied.clone() } else { Vec::new() };
+        // The front-end's committed pins, as `(pin, owner)`, overlaid on the
+        // Package/pin-map drawing so a chip shows the front-end's channels — the one
+        // cross-source a single-family view otherwise can't see.
+        let ledger_overlay: Vec<(crate::mcu_pinout::PinId, String)> = if self.view == ViewMode::Package {
+            self.active.frontend_applied.iter().map(|(p, per, r)| (*p, format!("{per}.{r}"))).collect()
+        } else {
+            Vec::new()
+        };
         // Captured from the front-end view (Apply / Clear), applied after render.
         let mut fe_action: Option<crate::frontend_view::FrontEndAction> = None;
 
@@ -1266,6 +1273,7 @@ impl eframe::App for PeriPlannerApp {
                     crate::phys_pinout::best_footprint(desc.name, ""),
                     design,
                     pin_map_pick,
+                    &ledger_overlay,
                 ),
                 ViewMode::AfTable => crate::af_view::show(ui, desc.raw, af_filter, Some(design)),
                 ViewMode::Analog => crate::analog_view::show(
@@ -1373,6 +1381,7 @@ impl eframe::App for PeriPlannerApp {
                             crate::phys_pinout::best_footprint(package.name(), package.package_label()),
                             h523,
                             pin_map_pick,
+                            &ledger_overlay,
                         );
                     }
                     ViewMode::Analog => {
@@ -2132,6 +2141,9 @@ impl eframe::App for PeriPlannerApp {
                         &self.active.design, self.active.variant, self.picked,
                     );
                     let chip = self.active.package.descriptor().raw.name;
+                    // Show pins the front-end planner / other sources have committed
+                    // but the typed picker doesn't model.
+                    crate::package_view::overlay_allocations(&mut paints, &ledger_overlay);
                     crate::package_view::overlay_board_headers(&mut paints, chip);
                     if let Some(b) = crate::board::boards_for(chip).first() {
                         ui.label(

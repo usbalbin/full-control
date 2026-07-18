@@ -76,6 +76,7 @@ pub fn show(
     footprint: Option<&'static PinoutRecord>,
     design: &mut H523Design,
     picked: &mut Option<(String, String)>,
+    allocations: &[(PinId, String)],
 ) {
     let problems = design.validate(raw);
     ui.horizontal(|ui| {
@@ -236,6 +237,10 @@ pub fn show(
         );
     }
 
+    // Shared-ledger overlay: mark pins committed by other sources (sibling
+    // peripherals / the front-end planner's Applied channels) so the drawing shows
+    // every taken pin, not just this design's own locks.
+    crate::package_view::overlay_allocations(&mut paints, allocations);
     // Nucleo header overlay: label each board pin with its Arduino name and flag
     // the board-reserved ones (informational — see package_view).
     crate::package_view::overlay_board_headers(&mut paints, raw.name);

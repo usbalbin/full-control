@@ -457,6 +457,56 @@ pub fn show(
 /// its Arduino label + reserved function into an existing paint's tooltip, or
 /// paint an otherwise-blank header pin (Arduino label as sublabel, reserved pins
 /// outlined by severity). Informational — never changes placement colours.
+/// Overlay the shared design's pin allocations (`pin → owner`, from the unified
+/// `PinPlan`) onto a paint map. A pin the view already paints (its own model's
+/// lock) is left as-is; a pin allocated by ANOTHER source — a sibling peripheral
+/// the view doesn't model, or the front-end planner's Applied channels — gets a
+/// muted "allocated elsewhere" mark with the owner in its tooltip. So the chip
+/// drawing shows EVERY committed pin, not just this view's private model.
+pub fn overlay_allocations(
+    paints: &mut HashMap<Pin, PinPaint>,
+    allocations: &[(crate::mcu_pinout::PinId, String)],
+) {
+    let fill = Color32::from_rgb(86, 76, 58);
+    let border = Stroke::new(1.0, Color32::from_rgb(150, 128, 88));
+    for (pid, owner) in allocations {
+        let key = Pin::new(pid.port, pid.num);
+        match paints.get_mut(&key) {
+            // Already meaningfully painted (this view's own lock: it has a label) —
+            // just fold the owner into the tooltip.
+            Some(pp) if pp.sublabel.is_some() => {
+                if pp.tooltip.as_deref().is_none_or(|t| !t.contains(owner.as_str())) {
+                    pp.tooltip = Some(match &pp.tooltip {
+                        Some(t) => format!("{t}\n(also: {owner})"),
+                        None => format!("allocated to {owner}"),
+                    });
+                }
+            }
+            // A blank/free pin in this view (e.g. the G474 picker paints every pin)
+            // but allocated by ANOTHER source → mark it.
+            Some(pp) => {
+                pp.fill = fill;
+                pp.border = Some(border);
+                pp.sublabel = Some("◆".to_string());
+                pp.tooltip = Some(format!("allocated to {owner}"));
+                pp.interactive = false;
+            }
+            None => {
+                paints.insert(
+                    key,
+                    PinPaint {
+                        fill,
+                        border: Some(border),
+                        sublabel: Some("◆".to_string()),
+                        tooltip: Some(format!("allocated to {owner}")),
+                        interactive: false,
+                    },
+                );
+            }
+        }
+    }
+}
+
 pub fn overlay_board_headers(paints: &mut HashMap<Pin, PinPaint>, chip_name: &str) {
     let Some(b) = crate::board::boards_for(chip_name).first().copied() else {
         return;
@@ -1213,7 +1263,39 @@ fn draw_generic_quad(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcu_pinout::PinId;
     use crate::phys_pinout;
+
+    #[test]
+    fn overlay_allocations_marks_uncovered_pins_and_leaves_labelled_ones() {
+        use std::collections::HashMap;
+        let blank = |sub: Option<&str>| PinPaint {
+            fill: Color32::BLACK,
+            border: None,
+            sublabel: sub.map(str::to_string),
+            tooltip: None,
+            interactive: true,
+        };
+        let mut paints: HashMap<Pin, PinPaint> = HashMap::new();
+        paints.insert(Pin::new('A', 9), blank(Some("TX"))); // view's own lock (labelled)
+        paints.insert(Pin::new('A', 0), blank(None)); // free/blank (e.g. the G474 picker)
+        let alloc = vec![
+            (PinId { port: 'A', num: 9 }, "USART1.TX".to_string()),
+            (PinId { port: 'A', num: 0 }, "ADC1.IN1".to_string()),
+            (PinId { port: 'B', num: 3 }, "ADC1.IN12".to_string()),
+        ];
+        overlay_allocations(&mut paints, &alloc);
+        // A labelled pin keeps its label (not overwritten by the overlay).
+        assert_eq!(paints[&Pin::new('A', 9)].sublabel.as_deref(), Some("TX"));
+        // A blank pin gets the ◆ mark + owner tooltip.
+        let a0 = &paints[&Pin::new('A', 0)];
+        assert_eq!(a0.sublabel.as_deref(), Some("◆"));
+        assert!(a0.tooltip.as_deref().unwrap().contains("ADC1.IN1"));
+        assert!(!a0.interactive);
+        // An absent pin is inserted + marked.
+        assert!(paints.contains_key(&Pin::new('B', 3)));
+        assert_eq!(paints[&Pin::new('B', 3)].sublabel.as_deref(), Some("◆"));
+    }
 
     #[test]
     fn quad_layout_from_record_places_gpio_at_datasheet_position() {
