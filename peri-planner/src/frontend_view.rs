@@ -43,7 +43,9 @@ fn set_weights(cfg: &mut PlanConfig, w: (i32, i32, i32, i32)) {
     (cfg.w_pga_pair, cfg.w_pga_single, cfg.w_trigger, cfg.w_cross_adc) = w;
 }
 
-type MemoKey = (usize, usize, PlanConfig, BTreeSet<PinId>, usize, Connector);
+// Cheap, copyable part of the memo key (everything except the reservation set,
+// which is compared by value without cloning on a hit).
+type MemoKey = (usize, usize, PlanConfig, usize, Connector);
 
 /// Ephemeral view state: the solver config, the user's pin reservations, and a
 /// per-input memo of the solved plan (re-solves only when an input changes).
@@ -56,6 +58,9 @@ pub struct FrontEndState {
     pub board: Option<&'static BoardProfile>,
     pub connector: Connector,
     key: Option<MemoKey>,
+    /// The reservation set that produced the cached `plan`, kept alongside `key`
+    /// so a memo hit is a by-value compare with no per-frame clone.
+    key_exclude: BTreeSet<PinId>,
     plan: FrontEndPlan,
 }
 
@@ -65,15 +70,9 @@ impl FrontEndState {
     fn ensure(&mut self, raw: &'static RawMcuData, footprint: Option<&'static PinoutRecord>) {
         let fp = footprint.map(|r| r as *const PinoutRecord as usize).unwrap_or(0);
         let board_ptr = self.board.map_or(0, |b| b as *const BoardProfile as usize);
-        let key: MemoKey = (
-            raw as *const RawMcuData as usize,
-            fp,
-            self.cfg,
-            self.exclude.clone(),
-            board_ptr,
-            self.connector,
-        );
-        if self.key.as_ref() == Some(&key) {
+        let key: MemoKey = (raw as *const RawMcuData as usize, fp, self.cfg, board_ptr, self.connector);
+        // Cheap tuple compare + a by-value set compare (no allocation on a hit).
+        if self.key == Some(key) && self.key_exclude == self.exclude {
             return;
         }
         let bonded: BTreeSet<PinId> = match footprint {
@@ -87,6 +86,7 @@ impl FrontEndState {
         let eff: BTreeSet<PinId> = base.difference(&self.exclude).copied().collect();
         self.plan = plan(raw, Some(&eff), self.cfg);
         self.key = Some(key);
+        self.key_exclude = self.exclude.clone(); // clone only on a miss
     }
 }
 
@@ -116,14 +116,22 @@ pub fn show(
             let cur = st.board.map_or("(bare chip)", |b| b.name);
             egui::ComboBox::from_id_salt("fe_board").selected_text(cur).show_ui(ui, |ui| {
                 if ui.selectable_label(st.board.is_none(), "(bare chip)").clicked() && st.board.is_some() {
+                    // Drop only THIS board's seeded reservations; keep the user's
+                    // own manual reservations.
+                    if let Some(old) = st.board {
+                        st.exclude.retain(|p| !old.reserved_pins().contains(p));
+                    }
                     st.board = None;
-                    st.exclude.clear();
                 }
                 for b in &boards {
                     let sel = st.board.map(|x| x.name) == Some(b.name);
                     if ui.selectable_label(sel, b.name).clicked() && !sel {
+                        // Swap board reservations as a delta so user picks survive.
+                        if let Some(old) = st.board {
+                            st.exclude.retain(|p| !old.reserved_pins().contains(p));
+                        }
+                        st.exclude.extend(b.reserved_pins());
                         st.board = Some(b);
-                        st.exclude = b.reserved_pins(); // reserve board-used pins by default
                     }
                 }
             });
@@ -182,12 +190,16 @@ pub fn show(
             .on_hover_text("Pairs to give a comparator straddling both ends (COMP+ / external COMP−) for differential zero-cross detection. Spends a comparator per pair and forces the pair onto a specific pin combo.");
         ui.add(egui::Slider::new(&mut st.cfg.zero_cross_target, 0..=max_zc));
         ui.separator();
-        if st.cfg.adc_diff_target > max_zc {
-            st.cfg.adc_diff_target = max_zc;
+        // Zero-cross and ADC-diff both carve whole pairs, so together they can't
+        // exceed the pair budget — clamp ADC-diff to what zero-cross leaves, or the
+        // solver would silently drop the excess with no explanation.
+        let max_diff = max_zc.saturating_sub(st.cfg.zero_cross_target);
+        if st.cfg.adc_diff_target > max_diff {
+            st.cfg.adc_diff_target = max_diff;
         }
         ui.label("ADC hw-diff pairs:")
-            .on_hover_text("Pairs placed on an ADC IN/INN combo so DIFSEL differential mode is available: one zero-skew conversion reading (+ − −), toggleable with single-ended at runtime. Same ADC, so mutually exclusive with cross-ADC simultaneous sampling on that pair.");
-        ui.add(egui::Slider::new(&mut st.cfg.adc_diff_target, 0..=max_zc));
+            .on_hover_text("Pairs placed on an ADC IN/INN combo so DIFSEL differential mode is available: one zero-skew conversion reading (+ − −), toggleable with single-ended at runtime. Same ADC, so mutually exclusive with cross-ADC simultaneous sampling on that pair. Shares the pair budget with zero-cross.");
+        ui.add(egui::Slider::new(&mut st.cfg.adc_diff_target, 0..=max_diff));
     });
     // Capability taps: route a signal to extra pins for capabilities its primary
     // pin lacks (zero-cross on any pair, a trigger/PGA, or a redundant ADC).
@@ -308,7 +320,7 @@ pub fn show(
                     }
                     if pair.cross_adc {
                         ui.label(RichText::new("⇉ sim").color(ADC_COL).small())
-                            .on_hover_text("Both ends read on different ADCs → sample simultaneously (good CMRR when subtracted).");
+                            .on_hover_text("The pair can be sampled simultaneously — its two ends are readable on different ADCs (natively, or via a redundant-ADC tap on one end) → good CMRR when the difference is taken.");
                     }
                 });
                 ui.end_row();

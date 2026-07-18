@@ -56,7 +56,6 @@ pub enum Connector {
 }
 
 impl Connector {
-    pub const ALL: [Connector; 2] = [Connector::Morpho, Connector::Arduino];
     pub fn label(self) -> &'static str {
         match self {
             Connector::Morpho => "ST Morpho (CN7/CN10)",
@@ -269,7 +268,9 @@ pub static NUCLEO_H533RE: BoardProfile = BoardProfile {
 /// B1 = PC13; VCP = UART2 PA2/PA3 (muxed, exclusive with the Arduino UART).
 pub static NUCLEO_C5A3ZG: BoardProfile = BoardProfile {
     name: "NUCLEO-C5A3ZG",
-    chip_prefix: "STM32C5A3",
+    // Pinned to the ZG (LQFP144) package — the Arduino/LED pins (PH4/PE13/PG1/PG2)
+    // exist only there; a smaller-package C5A3 must not match this profile.
+    chip_prefix: "STM32C5A3Z",
     pins: &[
         p('H', 4, Some("A0"), None),
         p('H', 5, Some("A1"), None),

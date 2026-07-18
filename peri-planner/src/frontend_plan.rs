@@ -592,19 +592,55 @@ pub fn plan_from(
         .copied()
         .filter(|o| idx_of.contains_key(&o.plus) && idx_of.contains_key(&o.minus))
         .collect();
-    let diff_opts: Vec<AdcDiffOption> = diff_options
+    // Pin "richness" (carries a COMP and/or OPAMP role) — the shared ADC-diff sort
+    // key, so the carve (Stage Xd) and its ceiling estimate pick the SAME matching
+    // order; that makes the ceiling a true upper bound on the carve's result.
+    let rich = |p: PinId| {
+        idx_of.get(&p).map_or(0u8, |i| {
+            (!caps[*i].opamp.is_empty()) as u8 + (!caps[*i].comp.is_empty()) as u8
+        })
+    };
+    let mut diff_opts: Vec<AdcDiffOption> = diff_options
         .iter()
         .copied()
         .filter(|o| idx_of.contains_key(&o.plus) && idx_of.contains_key(&o.minus))
         .collect();
+    diff_opts.sort_by_key(|o| (rich(o.plus) + rich(o.minus), o.adc, o.channel, o.plus, o.minus));
+
+    // Resource totals for the ceiling. With taps enabled the solver reaches
+    // comparators/opamps beyond `caps` (via non-channel tap pins), so the ceiling
+    // counts those too — otherwise the achieved plan could EXCEED a reported "≤N"
+    // bound (the module's honesty guarantee). Taps off ⇒ tight native bounds.
+    let tap_on = cfg.tap_budget > 0;
+    let n_comps = if tap_on {
+        all_comps.iter().copied().chain(tap_pool.comp_inp.keys().copied()).collect::<BTreeSet<_>>().len()
+    } else {
+        all_comps.len()
+    };
+    let n_opamps = if tap_on {
+        all_opamps
+            .iter()
+            .copied()
+            .chain(tap_pool.opamp_vinp.keys().copied().filter(|o| out_adc.contains_key(o)))
+            .collect::<BTreeSet<_>>()
+            .len()
+    } else {
+        all_opamps.len()
+    };
     let ceiling = Ceiling {
         requested_channels: channels,
         adc_pins: caps.len(),
-        comps: all_comps.len(),
-        opamps: all_opamps.len(),
-        max_pga_pairs: (all_opamps.len() / 2).min(channels / 2),
-        max_triggers: all_comps.len().min(channels),
-        max_zero_cross_pairs: max_zero_cross(&zc_opts, channels / 2),
+        comps: n_comps,
+        opamps: n_opamps,
+        max_pga_pairs: (n_opamps / 2).min(channels / 2),
+        max_triggers: n_comps.min(channels),
+        max_zero_cross_pairs: if tap_on {
+            // Any comparator with a bonded INP and a bonded INM can straddle a pair
+            // (natively or via taps).
+            tap_pool.comp_inp.keys().filter(|c| tap_pool.comp_inm.contains_key(*c)).count().min(channels / 2)
+        } else {
+            max_zero_cross(&zc_opts, channels / 2)
+        },
         max_adc_diff_pairs: max_adc_diff(&diff_opts, channels / 2),
     };
 
@@ -659,16 +695,10 @@ pub fn plan_from(
     // Carved onto specific pins; same-ADC, so these are NOT cross-ADC. ----
     if cfg.adc_diff_target > 0 {
         let want = cfg.adc_diff_target.min(channels / 2 - zc_pairs.len());
-        // Prefer combos whose pins are plain ADC (no COMP/OPAMP role), so ADC-diff
-        // doesn't needlessly cannibalize trigger / PGA options.
-        let rich = |p: PinId| {
-            idx_of.get(&p).map_or(0u8, |i| {
-                (!caps[*i].opamp.is_empty()) as u8 + (!caps[*i].comp.is_empty()) as u8
-            })
-        };
-        let mut opts = diff_opts.clone();
-        opts.sort_by_key(|o| (rich(o.plus) + rich(o.minus), o.adc, o.channel, o.plus, o.minus));
-        for o in &opts {
+        // `diff_opts` is already sorted rich-last (plain-pin combos first, matching
+        // the ceiling's `max_adc_diff`) so ADC-diff doesn't needlessly cannibalize
+        // trigger / PGA options and the carve never beats its own ceiling.
+        for o in &diff_opts {
             if diff_pairs.len() >= want {
                 break;
             }
@@ -745,6 +775,13 @@ pub fn plan_from(
             reads.insert(pa, AdcRead::ViaOpamp { opamp: oa, adc: aa, ch: ca });
             reads.insert(pb, AdcRead::ViaOpamp { opamp: ob, adc: ab, ch: cb });
             pga_pairs.push((pa, pb));
+        } else {
+            // No free OPAINTOEN output slot for the opamp(s) — DEMOTE both pins to
+            // plain so they don't falsely carry a PGA. They fall through to Stage C
+            // fill and get a direct ADC read (or stay unplaced); the opamp⇔ViaOpamp
+            // invariant is preserved.
+            opamp_of_pin.remove(&pa);
+            opamp_of_pin.remove(&pb);
         }
         i += 2;
     }
@@ -755,6 +792,8 @@ pub fn plan_from(
         if let Some((a, c)) = pick_free_slot(out_adc.get(op), &used_slot) {
             used_slot.insert((a, c));
             reads.insert(pi, AdcRead::ViaOpamp { opamp: op, adc: a, ch: c });
+        } else {
+            opamp_of_pin.remove(&pi); // demote — no output slot (see above)
         }
     }
 
@@ -857,10 +896,10 @@ pub fn plan_from(
         if let Some(p) = partner_pos {
             let second = rest.remove(p);
             pair_idx.push((first, second));
-        } else {
-            // Odd one out — pair with itself's slot as a lone channel (rare).
-            pair_idx.push((first, first));
         }
+        // else: an odd leftover with no partner is left UNPAIRED (dropped from the
+        // plan) rather than emitting a degenerate self-pair that would claim one
+        // pin on both ends. It is reflected in `unplaced_channels`.
     }
 
     // ---- Stage T: capability taps. Route a signal to up to cfg.tap_budget spare
@@ -1084,7 +1123,9 @@ pub fn plan_from(
         pairs.push(PairPlan { index: n, pos, neg, full_pga, cross_adc, zero_cross, adc_diff });
     }
 
-    let placed = chosen.len();
+    // Placed = pins that actually landed in a (2-distinct-pin) pair. An odd
+    // leftover that couldn't be paired is NOT counted as placed.
+    let placed = pair_idx.len() * 2;
     let unplaced_channels = channels.saturating_sub(placed);
     let mut notes = Vec::new();
     notes.push(format!(
@@ -1125,15 +1166,14 @@ pub fn plan_from(
     FrontEndPlan { pairs, ceiling, unplaced_channels, score, notes }
 }
 
-/// Achievable ADC hardware-diff pairs: a greedy vertex-disjoint matching over the
-/// `(plus, minus)` pin pairs (adjacent diff channels share a pin), capped at
-/// `cap`. Greedy is a valid *achievable* count — the number reported as "up to N".
+/// Greedy vertex-disjoint matching count over ADC-diff options **in the given
+/// order**, capped at `cap`. The caller passes the same rich-sorted order the
+/// carve uses, so this is a true upper bound on the carve's realized count (the
+/// carve applies strictly more constraints — slot availability, the pair budget).
 fn max_adc_diff(options: &[AdcDiffOption], cap: usize) -> usize {
-    let mut opts: Vec<&AdcDiffOption> = options.iter().collect();
-    opts.sort_by_key(|o| (o.adc, o.channel, o.plus, o.minus));
     let mut used: BTreeSet<PinId> = BTreeSet::new();
     let mut n = 0;
-    for o in opts {
+    for o in options {
         if n >= cap {
             break;
         }
@@ -1425,6 +1465,58 @@ mod tests {
             .expect("PA0 is placed");
         assert!(matches!(pa0.read, AdcRead::ViaOpamp { opamp: "OPAMP1", .. }), "read via the opamp");
         assert_eq!(pa0.opamp, Some("OPAMP1"));
+    }
+
+    #[test]
+    fn underfilled_never_emits_a_degenerate_self_pair() {
+        // 3 usable pins on distinct ADCs, but 4 channels requested. The odd pin
+        // must be dropped (unplaced), NOT self-paired into a pair claiming one pin
+        // on both ends.
+        let mk = |port, num, adc: Slot| PinCap { pin: PinId { port, num }, adc: vec![adc], comp: vec![], opamp: vec![] };
+        let caps = vec![mk('A', 0, ("ADC1", 1)), mk('A', 1, ("ADC2", 1)), mk('A', 2, ("ADC3", 1))];
+        let p = plan_from(&caps, &OpampOutAdc::new(), &[], &[], &TapData::default(), 4, PlanConfig::default());
+        for pair in &p.pairs {
+            assert_ne!(pair.pos.pin, pair.neg.pin, "no self-paired pin");
+        }
+        assert_eq!(p.pairs.len(), 1, "3 pins → one real pair, one dropped");
+        assert_eq!(p.unplaced_channels, 2, "4 requested − 2 placed");
+    }
+
+    #[test]
+    fn opamp_pin_demoted_when_no_output_slot() {
+        // Two opamps whose OPAINTOEN outputs collide on the SAME single ADC slot →
+        // the pair can't be cross-slotted, so both pins must DEMOTE to plain (Direct
+        // read, no PGA) rather than keep a stale opamp label with a Direct read.
+        let mk = |port, num, adc: Slot, op| PinCap { pin: PinId { port, num }, adc: vec![adc], comp: vec![], opamp: vec![op] };
+        let caps = vec![mk('A', 0, ("ADC1", 5), "OPAMP1"), mk('A', 1, ("ADC1", 6), "OPAMP2")];
+        // Both opamps output only on ADC2 ch3 — contention with no cross-slot.
+        let out: OpampOutAdc = [("OPAMP1", vec![("ADC2", 3)]), ("OPAMP2", vec![("ADC2", 3)])].into_iter().collect();
+        let p = plan_from(&caps, &out, &[], &[], &TapData::default(), 2, PlanConfig::default());
+        for c in p.pairs.iter().flat_map(|pr| [&pr.pos, &pr.neg]) {
+            // Invariant: opamp set ⇔ ViaOpamp read (never opamp + Direct).
+            assert_eq!(c.opamp.is_some(), matches!(c.read, AdcRead::ViaOpamp { .. }), "{} broke opamp⇔ViaOpamp", c.pin.name());
+        }
+        assert_eq!(p.pga_channels(), 0, "both demoted to plain — no false PGA");
+    }
+
+    #[test]
+    fn achieved_never_exceeds_the_ceiling() {
+        // The module's honesty guarantee: for any config (incl. tap-heavy), the
+        // reported ceiling is a true upper bound on the achieved plan.
+        let caps = g474();
+        let out = opamp_out_adc(&crate::mcu_data::g474r::RAW);
+        let zc = zero_cross_options(&crate::mcu_data::g474r::RAW, None);
+        let diff = adc_diff_options(&crate::mcu_data::g474r::RAW, None);
+        let td = tap_data(&crate::mcu_data::g474r::RAW, None);
+        for (ch, zct, adt, tap) in [(16, 0, 0, 0), (16, 3, 2, 6), (16, 8, 0, 8), (8, 2, 2, 4), (16, 0, 6, 10)] {
+            let cfg = PlanConfig { channels: ch, zero_cross_target: zct, adc_diff_target: adt, tap_budget: tap, ..Default::default() };
+            let p = plan_from(&caps, &out, &zc, &diff, &td, ch, cfg);
+            let c = &p.ceiling;
+            assert!(p.triggers() <= c.max_triggers, "triggers {} > ceiling {} @ {cfg:?}", p.triggers(), c.max_triggers);
+            assert!(p.zero_cross_pairs() <= c.max_zero_cross_pairs, "zc {} > ceiling {} @ {cfg:?}", p.zero_cross_pairs(), c.max_zero_cross_pairs);
+            assert!(p.adc_diff_pairs() <= c.max_adc_diff_pairs, "adc-diff {} > ceiling {} @ {cfg:?}", p.adc_diff_pairs(), c.max_adc_diff_pairs);
+            assert!(p.full_pga_pairs() <= c.max_pga_pairs, "pga {} > ceiling {} @ {cfg:?}", p.full_pga_pairs(), c.max_pga_pairs);
+        }
     }
 
     #[test]
