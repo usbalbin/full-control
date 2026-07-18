@@ -476,6 +476,36 @@ impl FrontEndPlan {
     pub fn tap_pins(&self) -> usize {
         self.channels().map(|c| c.taps.len()).sum()
     }
+
+    /// Lower the plan into `(pin, peripheral, role)` allocations — the front-end's
+    /// contribution to the shared design when the user Applies it. One entry per
+    /// distinct pin the plan commits (each channel's primary-read pin, plus every
+    /// tap pin). Used to fold the front-end into the unified `PinPlan`.
+    pub fn applied(&self) -> Vec<(PinId, String, String)> {
+        fn read_owner(r: &AdcRead) -> (String, String) {
+            match r {
+                AdcRead::Direct { adc, ch } => (adc.to_string(), format!("IN{ch}")),
+                AdcRead::ViaOpamp { opamp, .. } => (opamp.to_string(), "VINP".to_string()),
+            }
+        }
+        let mut out: Vec<(PinId, String, String)> = Vec::new();
+        for c in self.channels() {
+            let (p, r) = read_owner(&c.read);
+            out.push((c.pin, p, r));
+            for t in &c.taps {
+                let (p, r) = match t.kind {
+                    TapKind::Trigger(comp) | TapKind::ZeroCrossInp(comp) => (comp.to_string(), "INP".to_string()),
+                    TapKind::ZeroCrossInm(comp) => (comp.to_string(), "INM".to_string()),
+                    TapKind::Pga(op) => (op.to_string(), "VINP".to_string()),
+                    TapKind::RedundantAdc => t.read.map(|rd| read_owner(&rd)).unwrap_or(("ADC".into(), "IN".into())),
+                };
+                out.push((t.pin, p, r));
+            }
+        }
+        out.sort_by_key(|(pin, _, _)| *pin);
+        out.dedup_by_key(|(pin, _, _)| *pin); // one owner per physical pin
+        out
+    }
 }
 
 /// Solver weights and channel count.
@@ -1516,6 +1546,37 @@ mod tests {
             assert!(p.zero_cross_pairs() <= c.max_zero_cross_pairs, "zc {} > ceiling {} @ {cfg:?}", p.zero_cross_pairs(), c.max_zero_cross_pairs);
             assert!(p.adc_diff_pairs() <= c.max_adc_diff_pairs, "adc-diff {} > ceiling {} @ {cfg:?}", p.adc_diff_pairs(), c.max_adc_diff_pairs);
             assert!(p.full_pga_pairs() <= c.max_pga_pairs, "pga {} > ceiling {} @ {cfg:?}", p.full_pga_pairs(), c.max_pga_pairs);
+        }
+    }
+
+    #[test]
+    fn applied_lowers_channels_to_pin_role_allocations() {
+        let caps = g474();
+        let out = opamp_out_adc(&crate::mcu_data::g474r::RAW);
+        let zc = zero_cross_options(&crate::mcu_data::g474r::RAW, None);
+        let td = tap_data(&crate::mcu_data::g474r::RAW, None);
+        // tap_budget>0 so tap pins are exercised too.
+        let cfg = PlanConfig { tap_budget: 4, ..Default::default() };
+        let p = plan_from(&caps, &out, &zc, &[], &td, 16, cfg);
+        let applied = p.applied();
+
+        // Every applied pin is a real plan pin (primary or tap), deduped.
+        let mut plan_pins: BTreeSet<PinId> = BTreeSet::new();
+        for c in p.pairs.iter().flat_map(|pr| [&pr.pos, &pr.neg]) {
+            plan_pins.insert(c.pin);
+            for t in &c.taps {
+                plan_pins.insert(t.pin);
+            }
+        }
+        let applied_pins: BTreeSet<PinId> = applied.iter().map(|(pin, _, _)| *pin).collect();
+        assert_eq!(applied_pins, plan_pins, "applied = every distinct plan pin");
+        assert_eq!(applied.len(), applied_pins.len(), "one owner per pin (deduped)");
+        // Owners are analog peripherals with sensible roles.
+        for (pin, per, role) in &applied {
+            let ok = (per.starts_with("ADC") && role.starts_with("IN"))
+                || (per.starts_with("OPAMP") && role == "VINP")
+                || (per.starts_with("COMP") && (role == "INP" || role == "INM"));
+            assert!(ok, "{} owner {per}.{role} is a valid analog allocation", pin.name());
         }
     }
 

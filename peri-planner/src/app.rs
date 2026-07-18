@@ -81,6 +81,12 @@ struct Project {
     /// (`"STM32<line><letter>"`). The editable planning state for any STM32.
     #[serde(default)]
     asset_designs: std::collections::HashMap<String, H523Design>,
+    /// The multi-channel front-end planner's committed `(pin, peripheral, role)`
+    /// allocations, once the user hits "Apply to design". Folded into
+    /// `to_pin_plan()` so the front-end's channels persist, export, and are visible
+    /// to (and respected by) every other view. Empty = the planner is live.
+    #[serde(default)]
+    frontend_applied: Vec<(crate::mcu_pinout::PinId, String, String)>,
 }
 
 impl Project {
@@ -96,6 +102,7 @@ impl Project {
             catalog_demands: crate::select::default_demands(),
             asset_chip: None,
             asset_designs: std::collections::HashMap::new(),
+            frontend_applied: Vec::new(),
         }
     }
 
@@ -135,6 +142,7 @@ impl Project {
             };
             let mut plan = d.to_pin_plan(target, desc.raw);
             crate::pin_plan::assign_dma(&mut plan, desc);
+            self.fold_frontend_applied(&mut plan);
             return plan;
         }
         let target = crate::pin_plan::Target {
@@ -153,7 +161,25 @@ impl Project {
         // Generic DMA channel assignment (descriptor-driven, one place for all
         // families) after the family lowerer produced placements/routes.
         crate::pin_plan::assign_dma(&mut plan, self.package.descriptor());
+        self.fold_frontend_applied(&mut plan);
         plan
+    }
+
+    /// Append the front-end planner's Applied channels as `PinPlan` placements, so
+    /// the front-end is a first-class part of the unified plan (export + ledger).
+    fn fold_frontend_applied(&self, plan: &mut crate::pin_plan::PinPlan) {
+        for (pin, peripheral, role) in &self.frontend_applied {
+            plan.placements.push(crate::pin_plan::Placement {
+                signal: crate::mcu_pinout::OwnedSignal { peripheral: peripheral.clone(), role: role.clone() },
+                pin: Some(*pin),
+                origin: crate::pin_plan::PinOrigin::Locked,
+                af: None,
+                role_kind: crate::pin_plan::RoleKind::default(),
+                irqs: Vec::new(),
+                package_pin: None,
+                net: None,
+            });
+        }
     }
 
     /// Pins the active design already commits to a peripheral, with an owner
@@ -1073,6 +1099,16 @@ impl PeriPlannerApp {
     /// Apply an edit from the C531 Converter view to `c531_design`. Kept
     /// outside the `Design` undo stack (like the H523-family designs) — the
     /// converter plan is a separate model.
+    /// Apply an Apply/Clear from the front-end planner to the active project's
+    /// committed allocations.
+    fn apply_fe_action(&mut self, action: Option<crate::frontend_view::FrontEndAction>) {
+        match action {
+            Some(crate::frontend_view::FrontEndAction::Apply(v)) => self.active.frontend_applied = v,
+            Some(crate::frontend_view::FrontEndAction::Clear) => self.active.frontend_applied.clear(),
+            None => {}
+        }
+    }
+
     fn apply_converter_action(&mut self, action: Option<ConverterAction>) {
         let Some(action) = action else { return };
         // Any edit other than Auto-assign clears the transient auto-assign notice.
@@ -1180,6 +1216,11 @@ impl eframe::App for PeriPlannerApp {
         // borrow ends immediately, leaving the design models free to mutate below.
         let allocated: Vec<(crate::mcu_pinout::PinId, String)> =
             if self.view == ViewMode::FrontEnd { self.active.allocated_pins() } else { Vec::new() };
+        // The front-end's own committed allocations (drives its frozen view).
+        let fe_applied: Vec<(crate::mcu_pinout::PinId, String, String)> =
+            if self.view == ViewMode::FrontEnd { self.active.frontend_applied.clone() } else { Vec::new() };
+        // Captured from the front-end view (Apply / Clear), applied after render.
+        let mut fe_action: Option<crate::frontend_view::FrontEndAction> = None;
 
         // Any-STM32 (arbitrary catalog part) mode: the SAME chrome as the planner,
         // but the chip is a lineup-descriptor part with the generic, editable
@@ -1234,13 +1275,16 @@ impl eframe::App for PeriPlannerApp {
                     crate::phys_pinout::best_footprint(desc.name, ""),
                     analog_cache,
                 ),
-                ViewMode::FrontEnd => crate::frontend_view::show(
-                    ui,
-                    desc.raw,
-                    crate::phys_pinout::best_footprint(desc.name, ""),
-                    frontend_state,
-                    &allocated,
-                ),
+                ViewMode::FrontEnd => {
+                    fe_action = crate::frontend_view::show(
+                        ui,
+                        desc.raw,
+                        crate::phys_pinout::best_footprint(desc.name, ""),
+                        frontend_state,
+                        &allocated,
+                        &fe_applied,
+                    );
+                }
                 ViewMode::Catalog => {
                     open = crate::catalog_view::show(
                         ui, catalog_query, catalog_demands, catalog_cache, catalog_sort,
@@ -1261,6 +1305,7 @@ impl eframe::App for PeriPlannerApp {
                 _ => crate::inventory_view::show(ui, desc),
             });
             self.pending_open = open;
+            self.apply_fe_action(fe_action);
             // Record this frame's pin-lock edits as one undo step (unless a nav
             // switched the active chip mid-frame — nav_epoch guards that).
             if self.nav_epoch == nav_before && self.non_g474_changed(&before) {
@@ -1340,12 +1385,13 @@ impl eframe::App for PeriPlannerApp {
                         );
                     }
                     ViewMode::FrontEnd => {
-                        crate::frontend_view::show(
+                        fe_action = crate::frontend_view::show(
                             ui,
                             descriptor.raw,
                             crate::phys_pinout::best_footprint(package.name(), package.package_label()),
                             frontend_state,
                             &allocated,
+                            &fe_applied,
                         );
                     }
                     ViewMode::Catalog => {
@@ -1373,6 +1419,7 @@ impl eframe::App for PeriPlannerApp {
             });
             self.pending_open = jump;
             self.apply_converter_action(conv_action);
+            self.apply_fe_action(fe_action);
             // Record the frame's edit — UNLESS navigation changed the active
             // project or MCU mid-frame (nav_epoch bumped, history already cleared),
             // which would otherwise push THIS project's pre-snapshot onto the OTHER
@@ -2137,7 +2184,7 @@ impl eframe::App for PeriPlannerApp {
                     );
                 }
                 ViewMode::FrontEnd => {
-                    crate::frontend_view::show(
+                    fe_action = crate::frontend_view::show(
                         ui,
                         self.active.package.descriptor().raw,
                         crate::phys_pinout::best_footprint(
@@ -2146,12 +2193,14 @@ impl eframe::App for PeriPlannerApp {
                         ),
                         &mut self.frontend_state,
                         &allocated,
+                        &fe_applied,
                     );
                 }
                 // Non-G474 views; never selectable while the G474 planner is active.
                 ViewMode::Converter | ViewMode::Peripherals => {}
             }
         });
+        self.apply_fe_action(fe_action);
     }
 }
 
@@ -2509,6 +2558,28 @@ mod seed_tests {
 
     fn dem(kind: &'static str, count: u8) -> DemandInput {
         DemandInput { kind, count, with_dma: false, options: vec![] }
+    }
+
+    #[test]
+    fn frontend_applied_folds_into_the_pin_plan() {
+        // The front-end's committed channels become first-class PinPlan placements
+        // (so they export + are visible to every view). Family-agnostic.
+        let mut p = Project::new("fe");
+        assert!(!p.to_pin_plan().placements.iter().any(|pl| pl.signal.peripheral == "ADC7"));
+        p.frontend_applied = vec![(
+            crate::mcu_pinout::PinId { port: 'A', num: 0 },
+            "ADC7".to_string(),
+            "IN9".to_string(),
+        )];
+        let plan = p.to_pin_plan();
+        let pl = plan
+            .placements
+            .iter()
+            .find(|pl| pl.signal.peripheral == "ADC7" && pl.signal.role == "IN9")
+            .expect("front-end allocation is in the plan");
+        assert_eq!(pl.pin, Some(crate::mcu_pinout::PinId { port: 'A', num: 0 }));
+        // And it surfaces through allocated_pins() for other-view respect.
+        assert!(p.allocated_pins().iter().any(|(pin, owner)| pin.num == 0 && owner == "ADC7.IN9"));
     }
 
     #[test]

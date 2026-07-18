@@ -22,6 +22,15 @@ use crate::phys_pinout::PinoutRecord;
 
 const WARN_COL: Color32 = Color32::from_rgb(220, 170, 70);
 const BLOCK_COL: Color32 = Color32::from_rgb(220, 110, 90);
+const APPLIED_COL: Color32 = Color32::from_rgb(120, 200, 140);
+
+/// What the front-end view asks the app to commit to the shared design.
+pub enum FrontEndAction {
+    /// Publish these `(pin, peripheral, role)` channel allocations into the design.
+    Apply(Vec<(PinId, String, String)>),
+    /// Withdraw the front-end's allocations and return to live planning.
+    Clear,
+}
 
 const PIN_COL: Color32 = Color32::from_rgb(220, 220, 230);
 const ADC_COL: Color32 = Color32::from_rgb(90, 180, 220);
@@ -106,11 +115,18 @@ pub fn show(
     footprint: Option<&'static PinoutRecord>,
     st: &mut FrontEndState,
     allocated: &[(PinId, String)],
-) {
+    applied: &[(PinId, String, String)],
+) -> Option<FrontEndAction> {
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{} — multi-channel front-end planner", raw.name)).strong());
         ui.label(RichText::new("(single-ended logging channels)").weak());
     });
+
+    // Applied (committed) state: the plan is published into the shared design and
+    // frozen. Show what was committed + a Clear to return to live planning.
+    if !applied.is_empty() {
+        return show_applied(ui, applied);
+    }
     ui.label(
         RichText::new(
             "Picks N single-ended input pins (in differential pairs) to keep the most options open: as many as possible also a COMP trigger or an OPAMP programmable-gain stage, pairs on distinct opamps and read on different ADCs (simultaneous sampling).",
@@ -282,6 +298,7 @@ pub fn show(
     st.ensure(raw, footprint, &allocated_set);
     let p = st.plan.clone();
     let cel = &p.ceiling;
+    let mut action: Option<FrontEndAction> = None;
 
     ui.separator();
     // ---- Ceiling + achieved summary. ----
@@ -308,6 +325,17 @@ pub fn show(
             p.tap_pins(),
             p.score,
         ));
+    });
+    // Apply: publish the plan into the shared design (see FrontEndAction).
+    let applied_now = p.applied();
+    ui.horizontal(|ui| {
+        if ui
+            .button(RichText::new(format!("✓ Apply plan to design ({} pins)", applied_now.len())).strong())
+            .on_hover_text("Commit these channel→pin allocations into the shared design: they persist, appear in the package/pin-map and export, and every other view respects them. Freezes the planner until you Clear.")
+            .clicked()
+        {
+            action = Some(FrontEndAction::Apply(applied_now.clone()));
+        }
     });
     for n in &p.notes {
         ui.label(RichText::new(format!("• {n}")).color(DIM).small());
@@ -366,6 +394,38 @@ pub fn show(
     if let Some(p) = reserve {
         st.exclude.insert(p);
     }
+    action
+}
+
+/// The frozen "applied" state: the plan is committed into the shared design.
+/// Lists the committed channel allocations and offers Clear to resume planning.
+fn show_applied(ui: &mut egui::Ui, applied: &[(PinId, String, String)]) -> Option<FrontEndAction> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("✓ Applied to design — {} pins committed", applied.len())).color(APPLIED_COL).strong());
+        if ui.button("Clear (resume planning)").on_hover_text("Withdraw the front-end's allocations from the design and return to live planning.").clicked() {
+            action = Some(FrontEndAction::Clear);
+        }
+    });
+    ui.label(
+        RichText::new("These channels are now first-class allocations: visible in the package/pin-map, respected by the other views, and included in Export / Gen-firmware.")
+            .weak()
+            .small(),
+    );
+    ui.separator();
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Grid::new("fe_applied").striped(true).num_columns(2).show(ui, |ui| {
+            ui.label(RichText::new("Pin").strong());
+            ui.label(RichText::new("Allocated to").strong());
+            ui.end_row();
+            for (pin, peripheral, role) in applied {
+                ui.label(RichText::new(pin.name()).color(PIN_COL).strong());
+                ui.label(RichText::new(format!("{peripheral}.{role}")).color(ADC_COL).small());
+                ui.end_row();
+            }
+        });
+    });
+    action
 }
 
 /// Render one channel as a row of chips; returns true if its pin was clicked
