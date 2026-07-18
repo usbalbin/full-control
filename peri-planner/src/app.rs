@@ -1981,7 +1981,7 @@ impl eframe::App for PeriPlannerApp {
                                         }
                                     }
                                 });
-                            if ui.small_button("x").clicked() {
+                            if ui.small_button("✕").clicked() {
                                 *to_remove = Some(i);
                             }
                         });

@@ -81,7 +81,7 @@ fn render_card(
             egui::RichText::new(format!("TIM{} ({})", instance.number(), kind))
                 .strong(),
         );
-        if ui.small_button("x").clicked() {
+        if ui.small_button("✕").clicked() {
             action = Some(TimersAction::Remove(req_idx));
         }
     });

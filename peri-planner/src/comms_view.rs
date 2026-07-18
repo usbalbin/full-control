@@ -87,7 +87,7 @@ fn render_card(
     let spec = design.requirements[req_idx];
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(spec.name()).strong());
-        if ui.small_button("x").clicked() {
+        if ui.small_button("✕").clicked() {
             action = Some(CommsAction::Remove(req_idx));
         }
     });

@@ -152,7 +152,7 @@ fn render_card(
 
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(format!("Leg {} — TIM{}", idx + 1, leg.tim.number())).strong());
-        if ui.small_button("x").clicked() {
+        if ui.small_button("✕").clicked() {
             action = Some(ConverterAction::RemoveLeg(idx));
         }
     });
