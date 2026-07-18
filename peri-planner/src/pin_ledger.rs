@@ -16,7 +16,7 @@
 //! is simply that plan, indexed by pin, with the owning peripheral classified
 //! back to a [`Source`] (planning tab). Build it via [`PinLedger::from_plan`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::mcu_pinout::{OwnedSignal, PinId};
 use crate::pin_plan::{PinOrigin, PinPlan};
@@ -43,10 +43,14 @@ pub enum Source {
 impl Source {
     /// Classify from a peripheral instance name (`"USART2"`, `"HRTIM1"`, …).
     fn from_peripheral(p: &str) -> Source {
-        // Order matters only where prefixes nest: HRTIM before TIM, and the
-        // async-serial trio (LPUART/UART/USART) are all Comms so order is moot.
+        // Order matters only where prefixes nest: HRTIM/LPTIM before TIM, and the
+        // async-serial group (LPUART/UART/USART) are all Comms so order is moot.
+        // The serial buses the Comms tab actually manages (so its where-to-free
+        // hint is accurate). Other interfaces (ETH/SDMMC/SAI/FMC/…) have no
+        // dedicated tab and correctly fall through to `Other`.
         if p.starts_with("SPI")
             || p.starts_with("I2C")
+            || p.starts_with("I3C")
             || p.starts_with("USART")
             || p.starts_with("UART")
             || p.starts_with("LPUART")
@@ -58,7 +62,7 @@ impl Source {
             Source::Comms
         } else if p.starts_with("HRTIM") {
             Source::Fabric
-        } else if p.starts_with("TIM") {
+        } else if p.starts_with("TIM") || p.starts_with("LPTIM") {
             Source::Timers
         } else if p.starts_with("ADC")
             || p.starts_with("DAC")
@@ -110,17 +114,18 @@ pub struct PinLedger {
 }
 
 impl PinLedger {
-    /// Build from a lowered [`PinPlan`]. `frontend_signals` are the `(peripheral,
-    /// role)` identities the front-end planner committed (from
-    /// `Project::frontend_applied`); they are already folded into `plan`, but
-    /// knowing which they are lets the ledger tag them [`Source::FrontEnd`] rather
-    /// than the generic analog class. Signal-based (not pin-based) so a placement
-    /// that merely shares a pin with a front-end channel is never mis-attributed.
-    pub fn from_plan(plan: &PinPlan, frontend_signals: &HashSet<OwnedSignal>) -> Self {
+    /// Build from a lowered [`PinPlan`]. `frontend_owned` maps each pin the
+    /// front-end planner committed to the exact `(peripheral, role)` it placed
+    /// there (from `Project::frontend_applied`). A placement is tagged
+    /// [`Source::FrontEnd`] only when BOTH its pin AND its signal match — an
+    /// `(peripheral, role)` is NOT unique across surfaces (a typed/generic design
+    /// can hold the *same* `OPAMP1.VINP` on a *different* pin), so matching by
+    /// signal alone, or pin alone, mis-attributes; the pair is the identity.
+    pub fn from_plan(plan: &PinPlan, frontend_owned: &HashMap<PinId, OwnedSignal>) -> Self {
         let mut owners: BTreeMap<PinId, Owner> = BTreeMap::new();
         for pl in &plan.placements {
             let Some(pin) = pl.pin else { continue };
-            let source = if frontend_signals.contains(&pl.signal) {
+            let source = if frontend_owned.get(&pin) == Some(&pl.signal) {
                 Source::FrontEnd
             } else {
                 Source::from_peripheral(&pl.signal.peripheral)
@@ -128,14 +133,23 @@ impl PinLedger {
             let cand = Owner { signal: pl.signal.clone(), source, origin: pl.origin };
             // A valid design has one owner per pin, but the PinPlan is a bag and
             // `fold_frontend_applied` appends without a collision check, so a rare
-            // cross-source double-book is possible. Resolve by firmness: a
-            // Locked/Forced pin outranks a Solver pick; on a tie the first (the
-            // plan is (peripheral,role)-sorted → deterministic) stays.
-            match owners.get(&pin) {
-                Some(existing) if origin_rank(existing.origin) >= origin_rank(cand.origin) => {}
-                _ => {
-                    owners.insert(pin, cand);
+            // same-pin double-book is possible. Resolve by firmness (Locked/Forced
+            // beat Solver); on a tie prefer the front-end owner (so the picker names
+            // the correct tab to free it), else keep the first (deterministic — the
+            // plan is (peripheral,role)-sorted).
+            let replace = match owners.get(&pin) {
+                None => true,
+                Some(existing) => {
+                    let (er, cr) = (origin_rank(existing.origin), origin_rank(cand.origin));
+                    if cr != er {
+                        cr > er
+                    } else {
+                        cand.source == Source::FrontEnd && existing.source != Source::FrontEnd
+                    }
                 }
+            };
+            if replace {
+                owners.insert(pin, cand);
             }
         }
         Self { owners }
@@ -221,8 +235,8 @@ mod tests {
             placement("HRTIM1", "CHA1", Some(pa8)),
             placement("USART2", "RX", None), // declared-but-unplaced → not in ledger
         ]);
-        let fe: HashSet<OwnedSignal> =
-            [OwnedSignal { peripheral: "ADC1".into(), role: "IN1".into() }].into_iter().collect();
+        let fe: HashMap<PinId, OwnedSignal> =
+            [(pa1, OwnedSignal { peripheral: "ADC1".into(), role: "IN1".into() })].into_iter().collect();
         let led = PinLedger::from_plan(&plan, &fe);
 
         assert_eq!(led.owner_of(pa9).unwrap().source, Source::Comms);
@@ -244,13 +258,33 @@ mod tests {
             placement("USART1", "TX", Some(pa9)),
             placement("OPAMP1", "VINP", Some(pa1)),
         ]);
-        let fe: HashSet<OwnedSignal> =
-            [OwnedSignal { peripheral: "OPAMP1".into(), role: "VINP".into() }].into_iter().collect();
+        let fe: HashMap<PinId, OwnedSignal> =
+            [(pa1, OwnedSignal { peripheral: "OPAMP1".into(), role: "VINP".into() })].into_iter().collect();
         let led = PinLedger::from_plan(&plan, &fe);
         let reserved = led.reserved_for_frontend();
         // The front-end must see the comms pin but NOT its own opamp pin.
         assert!(reserved.iter().any(|(p, _)| *p == pa9));
         assert!(!reserved.iter().any(|(p, _)| *p == pa1));
+    }
+
+    #[test]
+    fn frontend_tag_is_by_pin_and_signal_pair_not_signal_alone() {
+        // A multi-pin analog role (OPAMP VINP reaches several pins): the front-end
+        // committed it on PA1, the typed design placed the SAME OPAMP1.VINP on PA7.
+        // Only PA1 is the front-end's; PA7 belongs to the typed design.
+        let pa1 = PinId { port: 'A', num: 1 };
+        let pa7 = PinId { port: 'A', num: 7 };
+        let mut typed = placement("OPAMP1", "VINP", Some(pa7));
+        typed.origin = PinOrigin::Solver;
+        let plan = plan_with(vec![placement("OPAMP1", "VINP", Some(pa1)), typed]);
+        let fe: HashMap<PinId, OwnedSignal> =
+            [(pa1, OwnedSignal { peripheral: "OPAMP1".into(), role: "VINP".into() })].into_iter().collect();
+        let led = PinLedger::from_plan(&plan, &fe);
+        assert_eq!(led.owner_of(pa1).unwrap().source, Source::FrontEnd);
+        // PA7 must NOT be mis-tagged FrontEnd just because it shares the signal.
+        assert_eq!(led.owner_of(pa7).unwrap().source, Source::Analog);
+        // …so the front-end still plans AROUND the typed design's PA7.
+        assert!(led.reserved_for_frontend().iter().any(|(p, _)| *p == pa7));
     }
 
     #[test]
@@ -260,7 +294,7 @@ mod tests {
         let spi1 = OwnedSignal { peripheral: "SPI1".into(), role: "MOSI".into() };
         let led = PinLedger::from_plan(
             &plan_with(vec![placement("USART1", "TX", Some(pa9))]),
-            &HashSet::new(),
+            &HashMap::new(),
         );
         assert!(led.is_free_for(pa9, &usart1), "own lock is free for me");
         assert!(!led.is_free_for(pa9, &spi1), "another's lock is not free for me");
@@ -276,8 +310,8 @@ mod tests {
         let mut locked = placement("OPAMP1", "VINP", Some(pa1));
         locked.origin = PinOrigin::Locked;
         // Locked wins regardless of plan order.
-        let a = PinLedger::from_plan(&plan_with(vec![solver.clone(), locked.clone()]), &HashSet::new());
-        let b = PinLedger::from_plan(&plan_with(vec![locked, solver]), &HashSet::new());
+        let a = PinLedger::from_plan(&plan_with(vec![solver.clone(), locked.clone()]), &HashMap::new());
+        let b = PinLedger::from_plan(&plan_with(vec![locked, solver]), &HashMap::new());
         assert_eq!(a.owner_of(pa1).unwrap().signal.peripheral, "OPAMP1");
         assert_eq!(b.owner_of(pa1).unwrap().signal.peripheral, "OPAMP1");
     }

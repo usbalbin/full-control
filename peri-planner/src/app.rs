@@ -699,7 +699,10 @@ impl PeriPlannerApp {
                         );
                     });
             });
-        ctx.request_repaint(); // animate the countdown to expiry
+        // Tick a few times a second toward expiry — NOT free-running at frame rate:
+        // the ledger's per-frame `to_pin_plan` lower would otherwise rebuild ~60×/s
+        // for the toast's whole lifetime, and the toast is a static label anyway.
+        ctx.request_repaint_after(std::time::Duration::from_millis(120));
     }
 
     /// First-run "getting started" banner: the family-agnostic four-step workflow,
@@ -1308,16 +1311,18 @@ impl eframe::App for PeriPlannerApp {
             self.view,
             ViewMode::FrontEnd | ViewMode::Package | ViewMode::Comms | ViewMode::Timers | ViewMode::Converter
         ) {
-            let fe_signals: std::collections::HashSet<crate::mcu_pinout::OwnedSignal> = self
-                .active
-                .frontend_applied
-                .iter()
-                .map(|(_, per, role)| crate::mcu_pinout::OwnedSignal {
-                    peripheral: per.clone(),
-                    role: role.clone(),
-                })
-                .collect();
-            crate::pin_ledger::PinLedger::from_plan(&self.active.to_pin_plan(), &fe_signals)
+            // Each committed pin → the exact (peripheral, role) the front-end placed
+            // there, so the ledger tags FrontEnd by the (pin, signal) PAIR — not by
+            // signal alone (a typed design can hold the same OPAMP1.VINP elsewhere).
+            let fe_owned: std::collections::HashMap<crate::mcu_pinout::PinId, crate::mcu_pinout::OwnedSignal> =
+                self.active
+                    .frontend_applied
+                    .iter()
+                    .map(|(pin, per, role)| {
+                        (*pin, crate::mcu_pinout::OwnedSignal { peripheral: per.clone(), role: role.clone() })
+                    })
+                    .collect();
+            crate::pin_ledger::PinLedger::from_plan(&self.active.to_pin_plan(), &fe_owned)
         } else {
             crate::pin_ledger::PinLedger::default()
         };

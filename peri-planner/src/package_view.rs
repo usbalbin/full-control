@@ -480,15 +480,12 @@ pub fn overlay_allocations(
         // it, not just who has it (the "bring it together" payoff of the Source tag).
         let full = format!("allocated to {owner} — free it in the {}", owner_ref.source.where_to_free());
         match paints.get_mut(&key) {
-            // Already meaningfully painted (this view's own lock: it has a label) —
-            // just fold the owner into the tooltip.
+            // Already meaningfully painted → this is the view's OWN placement (a pin
+            // the ledger also lists, since it's built from the same plan). It already
+            // shows its label/tooltip, so leave it — annotating "(also: itself)" is
+            // noise. Cross-source commitments land on blank pins (arms below).
             Some(pp) if pp.sublabel.is_some() => {
-                if pp.tooltip.as_deref().is_none_or(|t| !t.contains(owner.as_str())) {
-                    pp.tooltip = Some(match &pp.tooltip {
-                        Some(t) => format!("{t}\n(also: {owner})"),
-                        None => full,
-                    });
-                }
+                let _ = pp;
             }
             // A blank/free pin in this view (e.g. the G474 picker paints every pin)
             // but allocated by ANOTHER source → mark it.
@@ -1290,7 +1287,7 @@ mod tests {
                 net: None,
             });
         }
-        crate::pin_ledger::PinLedger::from_plan(&plan, &std::collections::HashSet::new())
+        crate::pin_ledger::PinLedger::from_plan(&plan, &std::collections::HashMap::new())
     }
 
     #[test]
