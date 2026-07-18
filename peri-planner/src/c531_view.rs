@@ -51,6 +51,7 @@ pub fn show(
     design: &C531Design,
     package: Package,
     status: Option<&str>,
+    ledger: &crate::pin_ledger::PinLedger,
 ) -> Option<ConverterAction> {
     let mut action: Option<ConverterAction> = None;
     let descriptor = package.descriptor();
@@ -123,7 +124,7 @@ pub fn show(
             for (i, leg) in design.legs.iter().enumerate() {
                 ui.allocate_ui(egui::vec2(320.0, 0.0), |ui| {
                     ui.group(|ui| {
-                        if let Some(a) = render_card(ui, package, design, i, leg, &advanced_tims, &adcs) {
+                        if let Some(a) = render_card(ui, package, design, i, leg, &advanced_tims, &adcs, ledger) {
                             action = Some(a);
                         }
                     });
@@ -144,6 +145,7 @@ fn render_card(
     leg: &ConverterLeg,
     advanced_tims: &[TimId],
     adcs: &[AdcInstance],
+    ledger: &crate::pin_ledger::PinLedger,
 ) -> Option<ConverterAction> {
     let mut action: Option<ConverterAction> = None;
     let fabric = package.descriptor().fabric;
@@ -312,14 +314,23 @@ fn render_card(
                     if ui.selectable_label(locked.is_none(), "auto").clicked() {
                         action = Some(ConverterAction::ClearPin(sig));
                     }
+                    let me = crate::pinout::signal_to_owned(sig);
                     for p in &pins {
                         let pid = crate::mcu_pinout::PinId { port: p.port, num: p.num };
-                        // Flag a pad already locked by a DIFFERENT signal.
-                        let taken_by = design.occupant_of(pid).filter(|o| {
-                            crate::pinout::signal_to_owned(sig).as_ref() != Some(*o)
+                        // A pad locked by a DIFFERENT C531 signal, OR committed by the
+                        // front-end planner (shared ledger) — either makes it off-limits.
+                        let own = design
+                            .occupant_of(pid)
+                            .filter(|o| me.as_ref() != Some(*o))
+                            .map(|o| format!("{}.{}", o.peripheral, o.role));
+                        let taken_by = own.or_else(|| {
+                            ledger
+                                .owner_of(pid)
+                                .filter(|o| o.source == crate::pin_ledger::Source::FrontEnd)
+                                .map(|o| o.label())
                         });
-                        let label = match taken_by {
-                            Some(o) => format!("{} (used by {}.{})", p.name(), o.peripheral, o.role),
+                        let label = match &taken_by {
+                            Some(o) => format!("{} (used by {o})", p.name()),
                             None => p.name(),
                         };
                         // A pad owned by another signal is shown DISABLED (like the

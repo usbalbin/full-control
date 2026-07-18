@@ -189,17 +189,6 @@ impl Project {
         }
     }
 
-    /// Pins the active design already commits to a peripheral, with an owner
-    /// label — derived from the unified [`PinPlan`] so it works for EVERY family.
-    /// The front-end planner treats these as reserved so it plans AROUND what the
-    /// comms / timers / fabric / converter views have already allocated.
-    pub(crate) fn allocated_pins(&self) -> Vec<(crate::mcu_pinout::PinId, String)> {
-        self.to_pin_plan()
-            .placements
-            .iter()
-            .filter_map(|pl| pl.pin.map(|p| (p, format!("{}.{}", pl.signal.peripheral, pl.signal.role))))
-            .collect()
-    }
 }
 
 /// The whole persisted project set (one RON blob). Save-compat with the
@@ -1308,24 +1297,34 @@ impl eframe::App for PeriPlannerApp {
             }
         }
 
-        // Pins the rest of the active design commits — the Front-end planner respects
-        // these (plans around them). Computed only on that tab; owned Vec so the
-        // &self borrow ends here, leaving the design models free to mutate below.
-        let allocated: Vec<(crate::mcu_pinout::PinId, String)> =
-            if self.view == ViewMode::FrontEnd { self.active.allocated_pins() } else { Vec::new() };
-        // The front-end's own committed allocations (drives its frozen view).
+        // The shared pin-ownership ledger: ONE `pin → owner` index, built once per
+        // frame from the unified `PinPlan`, that every planning view reads to know
+        // which pins are already committed and by whom. Replaces the three ad-hoc
+        // per-view vecs (`allocated` / `ledger_overlay` / `fe_applied`-as-reservation)
+        // this consolidates. Built only on views that consume it — each runs a full
+        // `to_pin_plan` lower, so the browse/finder tabs skip it. Owned value so the
+        // `&self` borrow ends here, leaving the design models free to mutate below.
+        let ledger: crate::pin_ledger::PinLedger = if matches!(
+            self.view,
+            ViewMode::FrontEnd | ViewMode::Package | ViewMode::Comms | ViewMode::Timers | ViewMode::Converter
+        ) {
+            let fe_signals: std::collections::HashSet<crate::mcu_pinout::OwnedSignal> = self
+                .active
+                .frontend_applied
+                .iter()
+                .map(|(_, per, role)| crate::mcu_pinout::OwnedSignal {
+                    peripheral: per.clone(),
+                    role: role.clone(),
+                })
+                .collect();
+            crate::pin_ledger::PinLedger::from_plan(&self.active.to_pin_plan(), &fe_signals)
+        } else {
+            crate::pin_ledger::PinLedger::default()
+        };
+        // The front-end's own committed allocations drive its frozen "Applied" view
+        // (its private render state — distinct from the shared read-path ledger).
         let fe_applied: Vec<(crate::mcu_pinout::PinId, String, String)> =
             if self.view == ViewMode::FrontEnd { self.active.frontend_applied.clone() } else { Vec::new() };
-        // The front-end's committed pins, as `(pin, owner)` — the shared ledger the
-        // single-family views otherwise can't see. Overlaid on the Package/pin-map
-        // drawing (so the chip shows the front-end's channels) AND fed to the Comms /
-        // Timers pin pickers (so they refuse a pin the front-end already claimed).
-        let ledger_overlay: Vec<(crate::mcu_pinout::PinId, String)> =
-            if matches!(self.view, ViewMode::Package | ViewMode::Comms | ViewMode::Timers) {
-                self.active.frontend_applied.iter().map(|(p, per, r)| (*p, format!("{per}.{r}"))).collect()
-            } else {
-                Vec::new()
-            };
         // Captured from the front-end view (Apply / Clear), applied after render.
         let mut fe_action: Option<crate::frontend_view::FrontEndAction> = None;
 
@@ -1374,7 +1373,7 @@ impl eframe::App for PeriPlannerApp {
                     crate::phys_pinout::best_footprint(desc.name, ""),
                     design,
                     pin_map_pick,
-                    &ledger_overlay,
+                    &ledger,
                 ),
                 ViewMode::AfTable => crate::af_view::show(ui, desc.raw, af_filter, Some(design)),
                 ViewMode::Analog => crate::analog_view::show(
@@ -1391,7 +1390,7 @@ impl eframe::App for PeriPlannerApp {
                         crate::phys_pinout::best_footprint(desc.name, ""),
                         frontend_cfg,
                         frontend_state,
-                        &allocated,
+                        &ledger,
                         &fe_applied,
                     );
                 }
@@ -1484,7 +1483,7 @@ impl eframe::App for PeriPlannerApp {
                             crate::phys_pinout::best_footprint(package.name(), package.package_label()),
                             h523,
                             pin_map_pick,
-                            &ledger_overlay,
+                            &ledger,
                         );
                     }
                     ViewMode::Analog => {
@@ -1503,7 +1502,7 @@ impl eframe::App for PeriPlannerApp {
                             crate::phys_pinout::best_footprint(package.name(), package.package_label()),
                             frontend_cfg,
                             frontend_state,
-                            &allocated,
+                            &ledger,
                             &fe_applied,
                         );
                     }
@@ -1525,7 +1524,7 @@ impl eframe::App for PeriPlannerApp {
                         );
                     }
                     ViewMode::Converter if package.mcu() == Mcu::C531 => {
-                        conv_action = crate::c531_view::show(ui, c531, package, c531_status);
+                        conv_action = crate::c531_view::show(ui, c531, package, c531_status, &ledger);
                     }
                     _ => crate::inventory_view::show(ui, descriptor),
                 }
@@ -2193,7 +2192,7 @@ impl eframe::App for PeriPlannerApp {
                     }
                 }
                 ViewMode::Comms => {
-                    let action = crate::comms_view::show(ui, &self.active.design, self.active.variant, &ledger_overlay);
+                    let action = crate::comms_view::show(ui, &self.active.design, self.active.variant, &ledger);
                     if let Some(a) = action {
                         use crate::comms_view::CommsAction;
                         match a {
@@ -2205,7 +2204,7 @@ impl eframe::App for PeriPlannerApp {
                     }
                 }
                 ViewMode::Timers => {
-                    let action = crate::timers_view::show(ui, &self.active.design, self.active.variant, &ledger_overlay);
+                    let action = crate::timers_view::show(ui, &self.active.design, self.active.variant, &ledger);
                     if let Some(a) = action {
                         use crate::timers_view::TimersAction;
                         match a {
@@ -2247,7 +2246,7 @@ impl eframe::App for PeriPlannerApp {
                     let chip = self.active.package.descriptor().raw.name;
                     // Show pins the front-end planner / other sources have committed
                     // but the typed picker doesn't model.
-                    crate::package_view::overlay_allocations(&mut paints, &ledger_overlay);
+                    crate::package_view::overlay_allocations(&mut paints, &ledger);
                     crate::package_view::overlay_board_headers(&mut paints, chip);
                     if let Some(b) = crate::board::boards_for(chip).first() {
                         ui.label(
@@ -2309,7 +2308,7 @@ impl eframe::App for PeriPlannerApp {
                         ),
                         &mut self.active.frontend_cfg,
                         &mut self.frontend_state,
-                        &allocated,
+                        &ledger,
                         &fe_applied,
                     );
                 }
@@ -2702,8 +2701,8 @@ mod seed_tests {
             .find(|pl| pl.signal.peripheral == "ADC7" && pl.signal.role == "IN9")
             .expect("front-end allocation is in the plan");
         assert_eq!(pl.pin, Some(crate::mcu_pinout::PinId { port: 'A', num: 0 }));
-        // And it surfaces through allocated_pins() for other-view respect.
-        assert!(p.allocated_pins().iter().any(|(pin, owner)| pin.num == 0 && owner == "ADC7.IN9"));
+        // The shared PinLedger is built from this same plan (classification /
+        // FrontEnd-tagging is covered by pin_ledger's own unit tests).
     }
 
     #[test]

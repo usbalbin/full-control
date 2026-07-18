@@ -16,7 +16,7 @@
 //! is simply that plan, indexed by pin, with the owning peripheral classified
 //! back to a [`Source`] (planning tab). Build it via [`PinLedger::from_plan`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 
 use crate::mcu_pinout::{OwnedSignal, PinId};
 use crate::pin_plan::{PinOrigin, PinPlan};
@@ -110,15 +110,17 @@ pub struct PinLedger {
 }
 
 impl PinLedger {
-    /// Build from a lowered [`PinPlan`]. `frontend_pins` are the pins the
-    /// front-end planner committed (from `Project::frontend_applied`); they are
-    /// already folded into `plan`, but knowing which they are lets the ledger tag
-    /// them [`Source::FrontEnd`] rather than the generic analog class.
-    pub fn from_plan(plan: &PinPlan, frontend_pins: &BTreeSet<PinId>) -> Self {
+    /// Build from a lowered [`PinPlan`]. `frontend_signals` are the `(peripheral,
+    /// role)` identities the front-end planner committed (from
+    /// `Project::frontend_applied`); they are already folded into `plan`, but
+    /// knowing which they are lets the ledger tag them [`Source::FrontEnd`] rather
+    /// than the generic analog class. Signal-based (not pin-based) so a placement
+    /// that merely shares a pin with a front-end channel is never mis-attributed.
+    pub fn from_plan(plan: &PinPlan, frontend_signals: &HashSet<OwnedSignal>) -> Self {
         let mut owners: BTreeMap<PinId, Owner> = BTreeMap::new();
         for pl in &plan.placements {
             let Some(pin) = pl.pin else { continue };
-            let source = if frontend_pins.contains(&pin) {
+            let source = if frontend_signals.contains(&pl.signal) {
                 Source::FrontEnd
             } else {
                 Source::from_peripheral(&pl.signal.peripheral)
@@ -144,11 +146,6 @@ impl PinLedger {
         self.owners.get(&pin)
     }
 
-    /// Is `pin` unclaimed?
-    pub fn is_free(&self, pin: PinId) -> bool {
-        !self.owners.contains_key(&pin)
-    }
-
     /// Self-exclusion: free *for the signal `me`* — unclaimed, or claimed by `me`
     /// itself (a signal's own lock is never a conflict with itself). This folds
     /// every picker's bespoke `Some(*p) != current` / `occupant == me` dance into
@@ -160,30 +157,9 @@ impl PinLedger {
         }
     }
 
-    /// The owner of `pin` iff it is someone OTHER than `me` — the pin's foreign
-    /// occupant, for naming it in a picker ("used by SPI1.MOSI").
-    pub fn foreign_owner(&self, pin: PinId, me: &OwnedSignal) -> Option<&Owner> {
-        self.owners.get(&pin).filter(|o| &o.signal != me)
-    }
-
-    /// Is `pin` claimed by anyone?
-    pub fn contains(&self, pin: PinId) -> bool {
-        self.owners.contains_key(&pin)
-    }
-
-    /// Is this ledger empty (a fresh design)?
-    pub fn is_empty(&self) -> bool {
-        self.owners.is_empty()
-    }
-
     /// Every `(pin, owner)`, pin-sorted.
     pub fn iter(&self) -> impl Iterator<Item = (&PinId, &Owner)> {
         self.owners.iter()
-    }
-
-    /// The set of all owned pins — the exclusion set a candidate picker subtracts.
-    pub fn pins(&self) -> BTreeSet<PinId> {
-        self.owners.keys().copied().collect()
     }
 
     /// The pins owned by any surface OTHER than the front-end planner — what the
@@ -245,7 +221,8 @@ mod tests {
             placement("HRTIM1", "CHA1", Some(pa8)),
             placement("USART2", "RX", None), // declared-but-unplaced → not in ledger
         ]);
-        let fe: BTreeSet<PinId> = [pa1].into_iter().collect();
+        let fe: HashSet<OwnedSignal> =
+            [OwnedSignal { peripheral: "ADC1".into(), role: "IN1".into() }].into_iter().collect();
         let led = PinLedger::from_plan(&plan, &fe);
 
         assert_eq!(led.owner_of(pa9).unwrap().source, Source::Comms);
@@ -255,7 +232,7 @@ mod tests {
         assert_eq!(led.owner_of(pa1).unwrap().source, Source::FrontEnd);
         assert_eq!(led.owner_of(pa1).unwrap().label(), "ADC1.IN1");
         // Unplaced role owns no pin.
-        assert!(led.is_free(PinId { port: 'Z', num: 0 }));
+        assert!(led.owner_of(PinId { port: 'Z', num: 0 }).is_none());
         assert_eq!(led.iter().count(), 4);
     }
 
@@ -267,7 +244,8 @@ mod tests {
             placement("USART1", "TX", Some(pa9)),
             placement("OPAMP1", "VINP", Some(pa1)),
         ]);
-        let fe: BTreeSet<PinId> = [pa1].into_iter().collect();
+        let fe: HashSet<OwnedSignal> =
+            [OwnedSignal { peripheral: "OPAMP1".into(), role: "VINP".into() }].into_iter().collect();
         let led = PinLedger::from_plan(&plan, &fe);
         let reserved = led.reserved_for_frontend();
         // The front-end must see the comms pin but NOT its own opamp pin.
@@ -282,12 +260,11 @@ mod tests {
         let spi1 = OwnedSignal { peripheral: "SPI1".into(), role: "MOSI".into() };
         let led = PinLedger::from_plan(
             &plan_with(vec![placement("USART1", "TX", Some(pa9))]),
-            &BTreeSet::new(),
+            &HashSet::new(),
         );
         assert!(led.is_free_for(pa9, &usart1), "own lock is free for me");
         assert!(!led.is_free_for(pa9, &spi1), "another's lock is not free for me");
-        assert!(led.foreign_owner(pa9, &usart1).is_none());
-        assert_eq!(led.foreign_owner(pa9, &spi1).unwrap().signal, usart1);
+        assert_eq!(led.owner_of(pa9).unwrap().signal, usart1);
     }
 
     #[test]
@@ -299,8 +276,8 @@ mod tests {
         let mut locked = placement("OPAMP1", "VINP", Some(pa1));
         locked.origin = PinOrigin::Locked;
         // Locked wins regardless of plan order.
-        let a = PinLedger::from_plan(&plan_with(vec![solver.clone(), locked.clone()]), &BTreeSet::new());
-        let b = PinLedger::from_plan(&plan_with(vec![locked, solver]), &BTreeSet::new());
+        let a = PinLedger::from_plan(&plan_with(vec![solver.clone(), locked.clone()]), &HashSet::new());
+        let b = PinLedger::from_plan(&plan_with(vec![locked, solver]), &HashSet::new());
         assert_eq!(a.owner_of(pa1).unwrap().signal.peripheral, "OPAMP1");
         assert_eq!(b.owner_of(pa1).unwrap().signal.peripheral, "OPAMP1");
     }

@@ -133,7 +133,7 @@ pub fn show(
     footprint: Option<&'static PinoutRecord>,
     cfg: &mut FrontEndConfig,
     cache: &mut FrontEndState,
-    allocated: &[(PinId, String)],
+    ledger: &crate::pin_ledger::PinLedger,
     applied: &[(PinId, String, String)],
 ) -> Option<FrontEndAction> {
     ui.horizontal(|ui| {
@@ -146,6 +146,10 @@ pub fn show(
     if !applied.is_empty() {
         return show_applied(ui, applied);
     }
+
+    // Pins the REST of the design owns — everything in the shared ledger except the
+    // front-end's own frozen channels (it must plan around others, not itself).
+    let allocated: Vec<(PinId, String)> = ledger.reserved_for_frontend();
     ui.label(
         RichText::new(
             "Picks N single-ended input pins (in differential pairs) to keep the most options open: as many as possible also a COMP trigger or an OPAMP programmable-gain stage, pairs on distinct opamps and read on different ADCs (simultaneous sampling).",

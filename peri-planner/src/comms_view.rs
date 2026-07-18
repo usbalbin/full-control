@@ -22,7 +22,7 @@ pub fn show(
     ui: &mut egui::Ui,
     design: &Design,
     variant: ChipVariant,
-    reserved: &[(crate::mcu_pinout::PinId, String)],
+    ledger: &crate::pin_ledger::PinLedger,
 ) -> Option<CommsAction> {
     let mut action: Option<CommsAction> = None;
 
@@ -54,7 +54,7 @@ pub fn show(
                         let card_w = 260.0;
                         ui.allocate_ui(egui::vec2(card_w, 0.0), |ui| {
                             ui.group(|ui| {
-                                if let Some(a) = render_card(ui, design, variant, i, reserved) {
+                                if let Some(a) = render_card(ui, design, variant, i, ledger) {
                                     action = Some(a);
                                 }
                             });
@@ -87,7 +87,7 @@ fn render_card(
     design: &Design,
     variant: ChipVariant,
     req_idx: usize,
-    reserved: &[(crate::mcu_pinout::PinId, String)],
+    ledger: &crate::pin_ledger::PinLedger,
 ) -> Option<CommsAction> {
     let mut action: Option<CommsAction> = None;
     let spec = design.requirements[req_idx];
@@ -169,7 +169,7 @@ fn render_card(
         return action;
     }
     for sig in signals {
-        if let Some(a) = render_pin_row(ui, design, variant, sig, reserved) {
+        if let Some(a) = render_pin_row(ui, design, variant, sig, ledger) {
             action = Some(a);
         }
     }
@@ -251,7 +251,7 @@ fn render_pin_row(
     design: &Design,
     variant: ChipVariant,
     signal: Signal,
-    reserved: &[(crate::mcu_pinout::PinId, String)],
+    ledger: &crate::pin_ledger::PinLedger,
 ) -> Option<CommsAction> {
     let mut action: Option<CommsAction> = None;
     let all_cands = pinout::pins_for(signal, variant);
@@ -276,13 +276,16 @@ fn render_pin_row(
                     action = Some(CommsAction::ClearPin(signal));
                 }
                 for p in &all_cands {
-                    // The front-end planner may have claimed this pin (shared ledger);
-                    // treat it exactly like a pin taken by another lock, naming its owner.
-                    let fe_owner =
-                        crate::package_view::owner_of(reserved, *p).filter(|_| Some(*p) != current);
+                    // A pin the front-end planner committed (shared ledger) is off-limits
+                    // here too; the own-design taken-set stays the `!cands` candidacy check.
+                    let pid = crate::mcu_pinout::PinId { port: p.port, num: p.num };
+                    let fe_owner = ledger
+                        .owner_of(pid)
+                        .filter(|o| o.source == crate::pin_ledger::Source::FrontEnd && Some(*p) != current)
+                        .map(|o| o.label());
                     let taken_by_other =
                         fe_owner.is_some() || (!cands.contains(p) && Some(*p) != current);
-                    let owner = fe_owner.map(str::to_owned).or_else(|| {
+                    let owner = fe_owner.or_else(|| {
                         taken_by_other
                             .then(|| design.occupant_of(*p))
                             .flatten()

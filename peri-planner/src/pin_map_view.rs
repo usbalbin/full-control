@@ -76,7 +76,7 @@ pub fn show(
     footprint: Option<&'static PinoutRecord>,
     design: &mut H523Design,
     picked: &mut Option<(String, String)>,
-    allocations: &[(PinId, String)],
+    ledger: &crate::pin_ledger::PinLedger,
 ) {
     let problems = design.validate(raw);
     ui.horizontal(|ui| {
@@ -136,16 +136,19 @@ pub fn show(
         .collect();
 
     // Candidate pins for the picked role: reachable AND free (or already its own).
-    // Also exclude pins the front-end planner has committed (the shared ledger), so
-    // placement here respects the front-end just as the front-end respects placement.
-    let ledger_pins: std::collections::BTreeSet<PinId> = allocations.iter().map(|(p, _)| *p).collect();
+    // The shared ledger's `is_free_for` folds in BOTH this design's own locks and
+    // every cross-source commitment (front-end / sibling views), while keeping the
+    // picked role's own pin a candidate — so placement here respects them all.
     let candidates: Vec<PinId> = picked
         .as_ref()
-        .map(|(p, r)| candidate_pins(raw, design, p, r))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|pid| !ledger_pins.contains(pid))
-        .collect();
+        .map(|(p, r)| {
+            let me = crate::mcu_pinout::OwnedSignal { peripheral: p.clone(), role: r.clone() };
+            candidate_pins(raw, design, p, r)
+                .into_iter()
+                .filter(|pid| ledger.is_free_for(*pid, &me))
+                .collect()
+        })
+        .unwrap_or_default();
     let picked_pin = picked
         .as_ref()
         .and_then(|(p, r)| design.locked_pin(p, r));
@@ -246,7 +249,7 @@ pub fn show(
     // Shared-ledger overlay: mark pins committed by other sources (sibling
     // peripherals / the front-end planner's Applied channels) so the drawing shows
     // every taken pin, not just this design's own locks.
-    crate::package_view::overlay_allocations(&mut paints, allocations);
+    crate::package_view::overlay_allocations(&mut paints, ledger);
     // Nucleo header overlay: label each board pin with its Arduino name and flag
     // the board-reserved ones (informational — see package_view).
     crate::package_view::overlay_board_headers(&mut paints, raw.name);

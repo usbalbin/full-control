@@ -463,22 +463,22 @@ pub fn show(
 /// the view doesn't model, or the front-end planner's Applied channels — gets a
 /// muted "allocated elsewhere" mark with the owner in its tooltip. So the chip
 /// drawing shows EVERY committed pin, not just this view's private model.
-/// The owner (if any) that a shared-ledger `allocations` list assigns to `pin` —
-/// the single lookup every family view uses to name a pin taken by the front-end
-/// planner (or another source) instead of showing an anonymous "(taken)".
-pub fn owner_of(allocations: &[(crate::mcu_pinout::PinId, String)], pin: Pin) -> Option<&str> {
-    let pid = crate::mcu_pinout::PinId { port: pin.port, num: pin.num };
-    allocations.iter().find(|(p, _)| *p == pid).map(|(_, owner)| owner.as_str())
-}
-
+/// Mark every pin the shared [`PinLedger`](crate::pin_ledger::PinLedger) reports
+/// as owned onto the package paints — folding a foreign owner into an existing
+/// label's tooltip, or drawing a `◆` (non-interactive) on an otherwise-blank pin.
+/// The single overlay every family drawing uses to show cross-source commitments.
 pub fn overlay_allocations(
     paints: &mut HashMap<Pin, PinPaint>,
-    allocations: &[(crate::mcu_pinout::PinId, String)],
+    ledger: &crate::pin_ledger::PinLedger,
 ) {
     let fill = Color32::from_rgb(86, 76, 58);
     let border = Stroke::new(1.0, Color32::from_rgb(150, 128, 88));
-    for (pid, owner) in allocations {
+    for (pid, owner_ref) in ledger.iter() {
         let key = Pin::new(pid.port, pid.num);
+        let owner = owner_ref.label();
+        // The ledger knows WHICH surface owns the pin → tell the user where to free
+        // it, not just who has it (the "bring it together" payoff of the Source tag).
+        let full = format!("allocated to {owner} — free it in the {}", owner_ref.source.where_to_free());
         match paints.get_mut(&key) {
             // Already meaningfully painted (this view's own lock: it has a label) —
             // just fold the owner into the tooltip.
@@ -486,7 +486,7 @@ pub fn overlay_allocations(
                 if pp.tooltip.as_deref().is_none_or(|t| !t.contains(owner.as_str())) {
                     pp.tooltip = Some(match &pp.tooltip {
                         Some(t) => format!("{t}\n(also: {owner})"),
-                        None => format!("allocated to {owner}"),
+                        None => full,
                     });
                 }
             }
@@ -496,7 +496,7 @@ pub fn overlay_allocations(
                 pp.fill = fill;
                 pp.border = Some(border);
                 pp.sublabel = Some("◆".to_string());
-                pp.tooltip = Some(format!("allocated to {owner}"));
+                pp.tooltip = Some(full);
                 pp.interactive = false;
             }
             None => {
@@ -506,7 +506,7 @@ pub fn overlay_allocations(
                         fill,
                         border: Some(border),
                         sublabel: Some("◆".to_string()),
-                        tooltip: Some(format!("allocated to {owner}")),
+                        tooltip: Some(full),
                         interactive: false,
                     },
                 );
@@ -1274,6 +1274,25 @@ mod tests {
     use crate::mcu_pinout::PinId;
     use crate::phys_pinout;
 
+    /// A small `PinLedger` from `(peripheral, role, pin)` triples for overlay tests.
+    fn ledger(rows: &[(&str, &str, PinId)]) -> crate::pin_ledger::PinLedger {
+        use crate::pin_plan::{Placement, PinOrigin, PinPlan, Target};
+        let mut plan = PinPlan::empty(Target { package: "G474R".into(), family: "G4".into() });
+        for (per, role, pin) in rows {
+            plan.placements.push(Placement {
+                signal: crate::mcu_pinout::OwnedSignal { peripheral: (*per).into(), role: (*role).into() },
+                pin: Some(*pin),
+                origin: PinOrigin::Locked,
+                af: None,
+                role_kind: crate::pin_plan::RoleKind::default(),
+                irqs: Vec::new(),
+                package_pin: None,
+                net: None,
+            });
+        }
+        crate::pin_ledger::PinLedger::from_plan(&plan, &std::collections::HashSet::new())
+    }
+
     #[test]
     fn overlay_allocations_marks_uncovered_pins_and_leaves_labelled_ones() {
         use std::collections::HashMap;
@@ -1287,12 +1306,12 @@ mod tests {
         let mut paints: HashMap<Pin, PinPaint> = HashMap::new();
         paints.insert(Pin::new('A', 9), blank(Some("TX"))); // view's own lock (labelled)
         paints.insert(Pin::new('A', 0), blank(None)); // free/blank (e.g. the G474 picker)
-        let alloc = vec![
-            (PinId { port: 'A', num: 9 }, "USART1.TX".to_string()),
-            (PinId { port: 'A', num: 0 }, "ADC1.IN1".to_string()),
-            (PinId { port: 'B', num: 3 }, "ADC1.IN12".to_string()),
-        ];
-        overlay_allocations(&mut paints, &alloc);
+        let led = ledger(&[
+            ("USART1", "TX", PinId { port: 'A', num: 9 }),
+            ("ADC1", "IN1", PinId { port: 'A', num: 0 }),
+            ("ADC1", "IN12", PinId { port: 'B', num: 3 }),
+        ]);
+        overlay_allocations(&mut paints, &led);
         // A labelled pin keeps its label (not overwritten by the overlay).
         assert_eq!(paints[&Pin::new('A', 9)].sublabel.as_deref(), Some("TX"));
         // A blank pin gets the ◆ mark + owner tooltip.
@@ -1303,17 +1322,6 @@ mod tests {
         // An absent pin is inserted + marked.
         assert!(paints.contains_key(&Pin::new('B', 3)));
         assert_eq!(paints[&Pin::new('B', 3)].sublabel.as_deref(), Some("◆"));
-    }
-
-    #[test]
-    fn owner_of_finds_the_ledger_owner_for_a_pin() {
-        let alloc = vec![
-            (PinId { port: 'A', num: 0 }, "ADC1.IN1".to_string()),
-            (PinId { port: 'B', num: 3 }, "OPAMP1.VINP".to_string()),
-        ];
-        assert_eq!(owner_of(&alloc, Pin::new('A', 0)), Some("ADC1.IN1"));
-        assert_eq!(owner_of(&alloc, Pin::new('B', 3)), Some("OPAMP1.VINP"));
-        assert_eq!(owner_of(&alloc, Pin::new('C', 7)), None);
     }
 
     #[test]
