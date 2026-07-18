@@ -265,6 +265,10 @@ pub struct PeriPlannerApp {
     /// the raw bytes, so the first `save` writes them to a recovery key instead of
     /// silently letting the new blob overwrite the unparseable one. Ephemeral.
     corrupt_blob: Option<String>,
+    /// Transient status message (text + egui-clock expiry, seconds) — surfaced so
+    /// otherwise-silent actions like the Export / Gen-firmware clipboard copy give
+    /// visible feedback. Ephemeral.
+    toast: Option<(String, f64)>,
 }
 
 impl Default for PeriPlannerApp {
@@ -292,6 +296,7 @@ impl Default for PeriPlannerApp {
             dropin_cache: Default::default(),
             dropin_focus: None,
             corrupt_blob: None,
+            toast: None,
         }
     }
 }
@@ -663,6 +668,37 @@ impl PeriPlannerApp {
         }
     }
 
+    /// Flash a transient status message for a few seconds (uses egui's monotonic
+    /// clock, so no wall-clock dependency). Surfaces otherwise-silent actions.
+    fn flash(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
+        let now = ctx.input(|i| i.time);
+        self.toast = Some((msg.into(), now + 3.5));
+    }
+
+    /// Draw the active toast (bottom-centre) and expire it when its time is up.
+    fn render_toast(&mut self, ctx: &egui::Context) {
+        let Some((text, until)) = self.toast.clone() else { return };
+        if ctx.input(|i| i.time) >= until {
+            self.toast = None;
+            return;
+        }
+        egui::Area::new(egui::Id::new("status_toast"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(egui::Color32::from_rgb(38, 66, 48))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("✓ {text}"))
+                                .color(egui::Color32::from_rgb(210, 240, 220))
+                                .strong(),
+                        );
+                    });
+            });
+        ctx.request_repaint(); // animate the countdown to expiry
+    }
+
     /// A persistent, family-agnostic status line: active chip + design counts +
     /// a validation rollup. Health at a glance from any view — the cross-family
     /// equivalent of the G474-only capability panel.
@@ -860,7 +896,9 @@ impl PeriPlannerApp {
                                 .get(&Project::asset_key(desc.name))
                                 .unwrap_or(&empty);
                             let text = d.export_summary(desc.name);
+                            let lines = text.lines().count();
                             ui.ctx().copy_text(text);
+                            self.flash(ctx, format!("Exported summary — {lines} lines copied"));
                         }
                     if ui
                         .button("Gen firmware")
@@ -868,7 +906,10 @@ impl PeriPlannerApp {
                         .clicked()
                     {
                         let plan = self.active.to_pin_plan();
-                        ui.ctx().copy_text(crate::codegen::generate(&plan));
+                        let code = crate::codegen::generate(&plan);
+                        let (lines, pins, holes) = plan_copy_stats(&plan, &code);
+                        ui.ctx().copy_text(code);
+                        self.flash(ctx, format!("Firmware scaffold — {lines} lines, {pins} pins, {holes} holes"));
                     }
                 } else {
                     ui.label("MCU:");
@@ -999,7 +1040,9 @@ impl PeriPlannerApp {
                                 self.h523(&empty).export_summary(self.active.package.name())
                             }
                         };
+                        let lines = text.lines().count();
                         ui.ctx().copy_text(text);
+                        self.flash(ctx, format!("Exported summary — {lines} lines copied"));
                     }
                     if ui
                         .button("Gen firmware")
@@ -1010,7 +1053,10 @@ impl PeriPlannerApp {
                         .clicked()
                     {
                         let plan = self.active.to_pin_plan();
-                        ui.ctx().copy_text(crate::codegen::generate(&plan));
+                        let code = crate::codegen::generate(&plan);
+                        let (lines, pins, holes) = plan_copy_stats(&plan, &code);
+                        ui.ctx().copy_text(code);
+                        self.flash(ctx, format!("Firmware scaffold — {lines} lines, {pins} pins, {holes} holes"));
                     }
                 }
             });
@@ -1182,6 +1228,9 @@ impl eframe::App for PeriPlannerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // A transient status toast survives across every branch/early-return below.
+        self.render_toast(ctx);
+
         // Keep the ephemeral asset descriptor in lockstep with the (persisted)
         // active `asset_chip` — covers reload of a saved any-STM32 chip and any
         // mutation of `asset_chip` (MCU combo, Close, project switch). Cheap: a
@@ -2216,6 +2265,13 @@ impl eframe::App for PeriPlannerApp {
         });
         self.apply_fe_action(fe_action);
     }
+}
+
+/// `(generated-line-count, resolved-pins, unresolved-holes)` for a Gen-firmware
+/// copy toast — the three numbers a user cares about after copying a scaffold.
+fn plan_copy_stats(plan: &crate::pin_plan::PinPlan, code: &str) -> (usize, usize, usize) {
+    let pins = plan.placements.iter().filter(|p| p.pin.is_some()).count();
+    (code.lines().count(), pins, plan.placements.len() - pins)
 }
 
 // ---------- Forward seed: Demand -> per-family model ----------
