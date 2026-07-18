@@ -136,10 +136,16 @@ pub fn show(
         .collect();
 
     // Candidate pins for the picked role: reachable AND free (or already its own).
+    // Also exclude pins the front-end planner has committed (the shared ledger), so
+    // placement here respects the front-end just as the front-end respects placement.
+    let ledger_pins: std::collections::BTreeSet<PinId> = allocations.iter().map(|(p, _)| *p).collect();
     let candidates: Vec<PinId> = picked
         .as_ref()
         .map(|(p, r)| candidate_pins(raw, design, p, r))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|pid| !ledger_pins.contains(pid))
+        .collect();
     let picked_pin = picked
         .as_ref()
         .and_then(|(p, r)| design.locked_pin(p, r));
