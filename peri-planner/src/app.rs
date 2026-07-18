@@ -87,6 +87,12 @@ struct Project {
     /// to (and respected by) every other view. Empty = the planner is live.
     #[serde(default)]
     frontend_applied: Vec<(crate::mcu_pinout::PinId, String, String)>,
+    /// The front-end planner's per-project config (solver knobs, pin reservations,
+    /// chosen dev board). Persisted here — not on the app — so it neither leaks
+    /// between projects nor is lost on reload. The volatile solve cache stays app-
+    /// global (`PeriPlannerApp::frontend_state`).
+    #[serde(default)]
+    frontend_cfg: crate::frontend_view::FrontEndConfig,
 }
 
 impl Project {
@@ -103,6 +109,7 @@ impl Project {
             asset_chip: None,
             asset_designs: std::collections::HashMap::new(),
             frontend_applied: Vec::new(),
+            frontend_cfg: crate::frontend_view::FrontEndConfig::default(),
         }
     }
 
@@ -1305,6 +1312,7 @@ impl eframe::App for PeriPlannerApp {
             let analog_filter = &mut self.analog_filter;
             let analog_cache = &mut self.analog_cache;
             let frontend_state = &mut self.frontend_state;
+            let frontend_cfg = &mut self.active.frontend_cfg;
             let catalog_query = &mut self.catalog_query;
             let catalog_cache = &mut self.catalog_eval_cache;
             let catalog_sort = &mut self.catalog_sort;
@@ -1339,6 +1347,7 @@ impl eframe::App for PeriPlannerApp {
                         ui,
                         desc.raw,
                         crate::phys_pinout::best_footprint(desc.name, ""),
+                        frontend_cfg,
                         frontend_state,
                         &allocated,
                         &fe_applied,
@@ -1400,6 +1409,7 @@ impl eframe::App for PeriPlannerApp {
             let analog_filter = &mut self.analog_filter;
             let analog_cache = &mut self.analog_cache;
             let frontend_state = &mut self.frontend_state;
+            let frontend_cfg = &mut self.active.frontend_cfg;
             let c531_status = self.c531_status.as_deref();
             // Active H523-family design, created on first touch for this MCU.
             // (`render_top_bar` above may have switched MCU this frame; this binds
@@ -1449,6 +1459,7 @@ impl eframe::App for PeriPlannerApp {
                             ui,
                             descriptor.raw,
                             crate::phys_pinout::best_footprint(package.name(), package.package_label()),
+                            frontend_cfg,
                             frontend_state,
                             &allocated,
                             &fe_applied,
@@ -2254,6 +2265,7 @@ impl eframe::App for PeriPlannerApp {
                             self.active.package.name(),
                             self.active.package.package_label(),
                         ),
+                        &mut self.active.frontend_cfg,
                         &mut self.frontend_state,
                         &allocated,
                         &fe_applied,

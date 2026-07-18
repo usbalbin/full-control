@@ -56,16 +56,32 @@ fn set_weights(cfg: &mut PlanConfig, w: (i32, i32, i32, i32)) {
 // which is compared by value without cloning on a hit).
 type MemoKey = (usize, usize, PlanConfig, usize, Connector);
 
-/// Ephemeral view state: the solver config, the user's pin reservations, and a
-/// per-input memo of the solved plan (re-solves only when an input changes).
-#[derive(Default)]
-pub struct FrontEndState {
+/// The **persisted, per-project** front-end config: the solver knobs, the user's
+/// pin reservations, and the chosen dev board. Lives on `Project` (not the app),
+/// so it neither leaks between projects nor is lost on reload. The board is stored
+/// by name and re-resolved to a `&'static BoardProfile` at use.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct FrontEndConfig {
     pub cfg: PlanConfig,
     /// Pins reserved for the rest of the system — removed before solving.
     pub exclude: BTreeSet<PinId>,
-    /// Active dev-board overlay (restricts pins + seeds reservations), if any.
-    pub board: Option<&'static BoardProfile>,
+    /// Chosen dev-board overlay by name (restricts pins + seeds reservations).
+    pub board_name: Option<String>,
     pub connector: Connector,
+}
+
+impl FrontEndConfig {
+    /// Resolve the chosen board name to its static profile (None = bare chip).
+    pub fn board(&self) -> Option<&'static BoardProfile> {
+        self.board_name.as_deref().and_then(crate::board::by_name)
+    }
+}
+
+/// Ephemeral, app-global solve cache: a per-input memo of the solved plan
+/// (re-solves only when an input changes). Not persisted, and self-invalidating
+/// across projects — a different `FrontEndConfig` simply misses and re-solves.
+#[derive(Default)]
+pub struct FrontEndState {
     key: Option<MemoKey>,
     /// The reservation / allocation sets that produced the cached `plan`, kept
     /// alongside `key` so a memo hit is a by-value compare with no per-frame clone.
@@ -83,28 +99,30 @@ impl FrontEndState {
         raw: &'static RawMcuData,
         footprint: Option<&'static PinoutRecord>,
         allocated: &BTreeSet<PinId>,
+        cfg: &FrontEndConfig,
+        board: Option<&'static BoardProfile>,
     ) {
         let fp = footprint.map(|r| r as *const PinoutRecord as usize).unwrap_or(0);
-        let board_ptr = self.board.map_or(0, |b| b as *const BoardProfile as usize);
-        let key: MemoKey = (raw as *const RawMcuData as usize, fp, self.cfg, board_ptr, self.connector);
+        let board_ptr = board.map_or(0, |b| b as *const BoardProfile as usize);
+        let key: MemoKey = (raw as *const RawMcuData as usize, fp, cfg.cfg, board_ptr, cfg.connector);
         // Cheap tuple compare + by-value set compares (no allocation on a hit).
-        if self.key == Some(key) && self.key_exclude == self.exclude && self.key_allocated == *allocated {
+        if self.key == Some(key) && self.key_exclude == cfg.exclude && self.key_allocated == *allocated {
             return;
         }
         let bonded: BTreeSet<PinId> = match footprint {
             Some(r) => bonded_pins(r),
             None => capabilities(raw, None).into_iter().map(|c| c.pin).collect(),
         };
-        let base = match self.board {
-            Some(b) => b.usable_pins(self.connector, &bonded),
+        let base = match board {
+            Some(b) => b.usable_pins(cfg.connector, &bonded),
             None => bonded,
         };
         // Off-limits = user reservations ∪ pins already allocated elsewhere.
         let eff: BTreeSet<PinId> =
-            base.iter().filter(|p| !self.exclude.contains(p) && !allocated.contains(p)).copied().collect();
-        self.plan = plan(raw, Some(&eff), self.cfg);
+            base.iter().filter(|p| !cfg.exclude.contains(p) && !allocated.contains(p)).copied().collect();
+        self.plan = plan(raw, Some(&eff), cfg.cfg);
         self.key = Some(key);
-        self.key_exclude = self.exclude.clone(); // clone only on a miss
+        self.key_exclude = cfg.exclude.clone(); // clone only on a miss
         self.key_allocated = allocated.clone();
     }
 }
@@ -113,7 +131,8 @@ pub fn show(
     ui: &mut egui::Ui,
     raw: &'static RawMcuData,
     footprint: Option<&'static PinoutRecord>,
-    st: &mut FrontEndState,
+    cfg: &mut FrontEndConfig,
+    cache: &mut FrontEndState,
     allocated: &[(PinId, String)],
     applied: &[(PinId, String, String)],
 ) -> Option<FrontEndAction> {
@@ -136,49 +155,54 @@ pub fn show(
     );
 
     // ---- Board overlay: plan a shield against a dev board's exposed/free pins. --
+    // Resolve the persisted board choice once; the selector below keeps this local
+    // in step with any change so the rest of the frame is consistent.
+    let mut board = cfg.board();
     let boards = crate::board::boards_for(raw.name);
     if !boards.is_empty() {
         ui.horizontal(|ui| {
             ui.label("Board:");
-            let cur = st.board.map_or("(bare chip)", |b| b.name);
+            let cur = board.map_or("(bare chip)", |b| b.name);
             egui::ComboBox::from_id_salt("fe_board").selected_text(cur).show_ui(ui, |ui| {
-                if ui.selectable_label(st.board.is_none(), "(bare chip)").clicked() && st.board.is_some() {
+                if ui.selectable_label(board.is_none(), "(bare chip)").clicked() && board.is_some() {
                     // Drop only THIS board's seeded reservations; keep the user's
                     // own manual reservations.
-                    if let Some(old) = st.board {
-                        st.exclude.retain(|p| !old.reserved_pins().contains(p));
+                    if let Some(old) = board {
+                        cfg.exclude.retain(|p| !old.reserved_pins().contains(p));
                     }
-                    st.board = None;
+                    cfg.board_name = None;
+                    board = None;
                 }
                 for b in &boards {
-                    let sel = st.board.map(|x| x.name) == Some(b.name);
+                    let sel = board.map(|x| x.name) == Some(b.name);
                     if ui.selectable_label(sel, b.name).clicked() && !sel {
                         // Swap board reservations as a delta so user picks survive.
-                        if let Some(old) = st.board {
-                            st.exclude.retain(|p| !old.reserved_pins().contains(p));
+                        if let Some(old) = board {
+                            cfg.exclude.retain(|p| !old.reserved_pins().contains(p));
                         }
-                        st.exclude.extend(b.reserved_pins());
-                        st.board = Some(b);
+                        cfg.exclude.extend(b.reserved_pins());
+                        cfg.board_name = Some(b.name.to_string());
+                        board = Some(b);
                     }
                 }
             });
-            if let Some(b) = st.board {
+            if let Some(b) = board {
                 ui.separator();
                 ui.label("Connector:");
                 // Offer the Arduino scope only when the board's Arduino map is known.
                 let has_arduino = !b.arduino_pins().is_empty();
-                if !has_arduino && st.connector == Connector::Arduino {
-                    st.connector = Connector::Morpho;
+                if !has_arduino && cfg.connector == Connector::Arduino {
+                    cfg.connector = Connector::Morpho;
                 }
-                ui.selectable_value(&mut st.connector, Connector::Morpho, Connector::Morpho.label());
+                ui.selectable_value(&mut cfg.connector, Connector::Morpho, Connector::Morpho.label());
                 if has_arduino {
-                    ui.selectable_value(&mut st.connector, Connector::Arduino, Connector::Arduino.label());
+                    ui.selectable_value(&mut cfg.connector, Connector::Arduino, Connector::Arduino.label());
                 } else {
                     ui.label(RichText::new("(Arduino map not yet added)").weak().small());
                 }
             }
         });
-        if st.board.is_some() {
+        if board.is_some() {
             ui.label(
                 RichText::new("Shield mode: only board-exposed pins are used; board-used pins (LED, button, VCP, SWD…) start reserved — free any below to reuse it (with the noted caveat).")
                     .weak()
@@ -191,28 +215,28 @@ pub fn show(
     // ---- Controls: channel count + objective emphasis. ----
     ui.horizontal(|ui| {
         ui.label("Channels:");
-        ui.add(egui::Slider::new(&mut st.cfg.channels, 2..=32).step_by(2.0));
-        ui.label(RichText::new(format!("= {} pairs", st.cfg.channels / 2)).weak());
+        ui.add(egui::Slider::new(&mut cfg.cfg.channels, 2..=32).step_by(2.0));
+        ui.label(RichText::new(format!("= {} pairs", cfg.cfg.channels / 2)).weak());
         ui.separator();
         ui.label("Priority:");
-        let cur = weights(&st.cfg);
+        let cur = weights(&cfg.cfg);
         if ui.selectable_label(cur == BALANCED, "Balanced").clicked() {
-            set_weights(&mut st.cfg, BALANCED);
+            set_weights(&mut cfg.cfg, BALANCED);
         }
         if ui.selectable_label(cur == FAVOR_TRIGGERS, "Favor triggers").clicked() {
-            set_weights(&mut st.cfg, FAVOR_TRIGGERS);
+            set_weights(&mut cfg.cfg, FAVOR_TRIGGERS);
         }
         if ui.selectable_label(cur == FAVOR_PGA, "Favor PGA").clicked() {
-            set_weights(&mut st.cfg, FAVOR_PGA);
+            set_weights(&mut cfg.cfg, FAVOR_PGA);
         }
     });
     // Advanced objectives — all opt-in (default 0/off), so they're folded away to
     // keep the two primary knobs above uncluttered. The header summarises what's on.
-    let adv_on = st.cfg.zero_cross_target > 0 || st.cfg.adc_diff_target > 0 || st.cfg.tap_budget > 0;
+    let adv_on = cfg.cfg.zero_cross_target > 0 || cfg.cfg.adc_diff_target > 0 || cfg.cfg.tap_budget > 0;
     let adv_header = if adv_on {
         format!(
             "▸ Advanced — {} zero-cross · {} ADC hw-diff · {} tap pins",
-            st.cfg.zero_cross_target, st.cfg.adc_diff_target, st.cfg.tap_budget
+            cfg.cfg.zero_cross_target, cfg.cfg.adc_diff_target, cfg.cfg.tap_budget
         )
     } else {
         "▸ Advanced (zero-cross · ADC hw-diff · capability taps)".to_string()
@@ -221,41 +245,40 @@ pub fn show(
         // Zero-cross: carve N pairs with a straddling comparator (COMP+ on one end,
         // external COMP− on the other → fires on the differential crossing).
         ui.horizontal(|ui| {
-            let max_zc = st.cfg.channels / 2;
-            if st.cfg.zero_cross_target > max_zc {
-                st.cfg.zero_cross_target = max_zc;
+            let max_zc = cfg.cfg.channels / 2;
+            if cfg.cfg.zero_cross_target > max_zc {
+                cfg.cfg.zero_cross_target = max_zc;
             }
             ui.label("Zero-cross pairs:")
                 .on_hover_text("Pairs to give a comparator straddling both ends (COMP+ / external COMP−) for differential zero-cross detection. Spends a comparator per pair and forces the pair onto a specific pin combo.");
-            ui.add(egui::Slider::new(&mut st.cfg.zero_cross_target, 0..=max_zc));
+            ui.add(egui::Slider::new(&mut cfg.cfg.zero_cross_target, 0..=max_zc));
             ui.separator();
             // Zero-cross and ADC-diff both carve whole pairs, so together they can't
             // exceed the pair budget — clamp ADC-diff to what zero-cross leaves.
-            let max_diff = max_zc.saturating_sub(st.cfg.zero_cross_target);
-            if st.cfg.adc_diff_target > max_diff {
-                st.cfg.adc_diff_target = max_diff;
+            let max_diff = max_zc.saturating_sub(cfg.cfg.zero_cross_target);
+            if cfg.cfg.adc_diff_target > max_diff {
+                cfg.cfg.adc_diff_target = max_diff;
             }
             ui.label("ADC hw-diff pairs:")
                 .on_hover_text("Pairs placed on an ADC IN/INN combo so DIFSEL differential mode is available: one zero-skew conversion reading (+ − −), toggleable with single-ended at runtime. Same ADC, so mutually exclusive with cross-ADC simultaneous sampling on that pair. Shares the pair budget with zero-cross.");
-            ui.add(egui::Slider::new(&mut st.cfg.adc_diff_target, 0..=max_diff));
+            ui.add(egui::Slider::new(&mut cfg.cfg.adc_diff_target, 0..=max_diff));
         });
         // Capability taps: route a signal to extra pins for capabilities its
         // primary pin lacks (zero-cross on any pair, a trigger/PGA, or a redundant ADC).
         ui.horizontal(|ui| {
             ui.label("Extra pins for taps:")
                 .on_hover_text("Route a signal to additional bonded pins (all high-Z analog inputs — paralleling on the PCB is fine) to gain capabilities its primary pin lacks: zero-cross on any pair (incl. full-PGA), a trigger, an opamp PGA (dual-range), or a redundant simultaneous ADC read. Costs one extra pin each.");
-            ui.add(egui::Slider::new(&mut st.cfg.tap_budget, 0..=16));
+            ui.add(egui::Slider::new(&mut cfg.cfg.tap_budget, 0..=16));
         });
     });
 
     // Reserved-pin chips. When a board is active, a reserved pin carries its
     // board function + electrical caveat (and is colour-coded by severity).
-    if !st.exclude.is_empty() {
-        let board = st.board;
+    if !cfg.exclude.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Reserved (click to free):").weak().small());
             let mut free: Option<PinId> = None;
-            for p in &st.exclude {
+            for p in &cfg.exclude {
                 let (col, hover) = board
                     .and_then(|b| b.find(*p))
                     .and_then(|bp| bp.reserved)
@@ -272,10 +295,10 @@ pub fn show(
                 }
             }
             if let Some(p) = free {
-                st.exclude.remove(&p);
+                cfg.exclude.remove(&p);
             }
             if ui.small_button("clear all").clicked() {
-                st.exclude.clear();
+                cfg.exclude.clear();
             }
         });
     }
@@ -295,8 +318,8 @@ pub fn show(
 
     // Solve (memoized) and take a cheap copy (small: ≤ channels/2 pairs) so the
     // borrow is released for the interactive exclude-clicks below.
-    st.ensure(raw, footprint, &allocated_set);
-    let p = st.plan.clone();
+    cache.ensure(raw, footprint, &allocated_set, cfg, board);
+    let p = cache.plan.clone();
     let cel = &p.ceiling;
     let mut action: Option<FrontEndAction> = None;
 
@@ -350,7 +373,6 @@ pub fn show(
     ui.label(RichText::new("Click any pin to reserve it (removed from the plan, then re-solved).").weak().small());
 
     // ---- Pair table. Collect a click into a local, apply after the loop. ----
-    let board = st.board;
     let mut reserve: Option<PinId> = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Grid::new("frontend_pairs").striped(true).num_columns(4).show(ui, |ui| {
@@ -392,7 +414,7 @@ pub fn show(
         });
     });
     if let Some(p) = reserve {
-        st.exclude.insert(p);
+        cfg.exclude.insert(p);
     }
     action
 }
@@ -487,5 +509,33 @@ fn tap_chip(t: &Tap) -> (String, Color32) {
             let r = t.read.map(|r| format!("{}.{}", r.adc(), r.ch())).unwrap_or_default();
             (format!("+{p} adc {r}"), ADC_COL)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_resolves_board_by_name_and_survives_serde() {
+        let mut cfg = FrontEndConfig::default();
+        assert!(cfg.board().is_none(), "default is a bare chip");
+        cfg.board_name = Some("NUCLEO-G474RE".to_string());
+        cfg.exclude.insert(PinId { port: 'A', num: 5 });
+        cfg.cfg.channels = 8;
+        cfg.connector = Connector::Arduino;
+        assert_eq!(cfg.board().map(|b| b.name), Some("NUCLEO-G474RE"));
+
+        // Round-trips through the persisted form (what a saved project stores).
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: FrontEndConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.board().map(|b| b.name), Some("NUCLEO-G474RE"));
+        assert_eq!(back.cfg.channels, 8);
+        assert_eq!(back.connector, Connector::Arduino);
+        assert!(back.exclude.contains(&PinId { port: 'A', num: 5 }));
+
+        // A stale/unknown board name resolves to bare chip, not a panic.
+        cfg.board_name = Some("NUCLEO-GONE".to_string());
+        assert!(cfg.board().is_none());
     }
 }

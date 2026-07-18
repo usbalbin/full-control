@@ -46,7 +46,7 @@ pub struct BoardPin {
 }
 
 /// Which connector a shield mounts on — sets the usable pin budget.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Connector {
     /// The 2×19 ST Morpho headers (CN7/CN10) — essentially every MCU pin.
     #[default]
@@ -106,6 +106,12 @@ pub fn boards_for(chip_name: &str) -> Vec<&'static BoardProfile> {
         .filter(|b| b.chip_prefixes.iter().any(|pfx| chip_name.starts_with(pfx)))
         .copied()
         .collect()
+}
+
+/// Resolve a board by its exact display name — the persistence path (a project
+/// stores the chosen board's name, not a `&'static` pointer, and re-resolves it).
+pub fn by_name(name: &str) -> Option<&'static BoardProfile> {
+    ALL_BOARDS.iter().copied().find(|b| b.name == name)
 }
 
 const fn p(port: char, num: u8, arduino: Option<&'static str>, reserved: Option<Reservation>) -> BoardPin {
@@ -390,6 +396,14 @@ mod tests {
         assert_eq!(a0, PinId { port: 'H', num: 4 });
         // C5A3ZG's extra LEDs are on port G.
         assert!(NUCLEO_C5A3ZG.find(PinId { port: 'G', num: 1 }).is_some(), "LD2 red = PG1");
+    }
+
+    #[test]
+    fn by_name_round_trips_every_board() {
+        for b in ALL_BOARDS {
+            assert_eq!(by_name(b.name).map(|x| x.name), Some(b.name));
+        }
+        assert!(by_name("NUCLEO-NOPE").is_none());
     }
 
     #[test]

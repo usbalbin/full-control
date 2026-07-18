@@ -509,7 +509,7 @@ impl FrontEndPlan {
 }
 
 /// Solver weights and channel count.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanConfig {
     /// Total single-ended channels (rounded up to an even number of pairs).
     pub channels: usize,
