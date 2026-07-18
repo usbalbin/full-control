@@ -68,8 +68,11 @@ impl Connector {
 #[derive(Clone, Copy, Debug)]
 pub struct BoardProfile {
     pub name: &'static str,
-    /// Descriptor-name prefix the board's chip matches (e.g. `"STM32G474R"`).
-    pub chip_prefix: &'static str,
+    /// Descriptor-name prefixes whose chips share this board's footprint and pin
+    /// map (e.g. `["STM32G474R"]`). Usually one, but a single physical board can
+    /// host several pin-compatible parts — the MB1814 Nucleo-64 takes any LQFP64
+    /// H5 (H503/H523/H533), so its profile matches all of them.
+    pub chip_prefixes: &'static [&'static str],
     pub pins: &'static [BoardPin],
 }
 
@@ -98,7 +101,11 @@ impl BoardProfile {
 
 /// Boards whose chip matches this descriptor name (e.g. `"STM32G474RET6"`).
 pub fn boards_for(chip_name: &str) -> Vec<&'static BoardProfile> {
-    ALL_BOARDS.iter().filter(|b| chip_name.starts_with(b.chip_prefix)).copied().collect()
+    ALL_BOARDS
+        .iter()
+        .filter(|b| b.chip_prefixes.iter().any(|pfx| chip_name.starts_with(pfx)))
+        .copied()
+        .collect()
 }
 
 const fn p(port: char, num: u8, arduino: Option<&'static str>, reserved: Option<Reservation>) -> BoardPin {
@@ -113,7 +120,7 @@ const fn res(function: &'static str, severity: Severity, caveat: &'static str) -
 /// internal HSI16 by default, so PF0/PF1 stay free.
 pub static NUCLEO_G474RE: BoardProfile = BoardProfile {
     name: "NUCLEO-G474RE",
-    chip_prefix: "STM32G474R",
+    chip_prefixes: &["STM32G474R"],
     pins: &[
         // Arduino analog header A0–A5.
         p('A', 0, Some("A0"), None),
@@ -225,9 +232,14 @@ const LSE_CAVEAT: &str = "32 kHz RTC crystal footprint — usable only if not po
 /// D0/D1 = PB15/PB14, D2 = PC8, D14/D15 = PB7/PB6 — note these differ from the
 /// G474RE Nucleo-64). Reserved: LD2 = PA5, B1 = PC13, VCP = USART2 PA2/PA3, SWD =
 /// PA13/PA14, LSE = PC14/PC15.
+///
+/// The MB1814 is the LQFP64 H5 Nucleo-64 and its footprint/header map is shared by
+/// every pin-compatible H5 in that package, so this profile also covers H503R and
+/// H523R (our inventory's H5 part is the H523RE) — ST only ships MB1814 as the
+/// H503RB and H533RE variants, but the shield-facing pins are identical.
 pub static NUCLEO_H533RE: BoardProfile = BoardProfile {
     name: "NUCLEO-H533RE",
-    chip_prefix: "STM32H533R",
+    chip_prefixes: &["STM32H533R", "STM32H523R", "STM32H503R"],
     pins: &[
         p('A', 0, Some("A0"), None),
         p('A', 1, Some("A1"), None),
@@ -270,7 +282,7 @@ pub static NUCLEO_C5A3ZG: BoardProfile = BoardProfile {
     name: "NUCLEO-C5A3ZG",
     // Pinned to the ZG (LQFP144) package — the Arduino/LED pins (PH4/PE13/PG1/PG2)
     // exist only there; a smaller-package C5A3 must not match this profile.
-    chip_prefix: "STM32C5A3Z",
+    chip_prefixes: &["STM32C5A3Z"],
     pins: &[
         p('H', 4, Some("A0"), None),
         p('H', 5, Some("A1"), None),
@@ -317,7 +329,10 @@ mod tests {
         assert!(!boards_for("STM32G474RET6").is_empty());
         assert!(!boards_for("STM32G474RB").is_empty());
         assert!(boards_for("STM32G474VET6").is_empty(), "V (LQFP100) is a different board");
-        assert!(boards_for("STM32H523RE").is_empty());
+        // The G474 board must not leak onto an H5 part — that H5 match belongs to
+        // the MB1814 profile instead (see all_boards_match_their_parts).
+        let g474_only: Vec<_> = boards_for("STM32H523RE").iter().map(|b| b.name).collect();
+        assert!(!g474_only.contains(&"NUCLEO-G474RE"));
     }
 
     #[test]
@@ -350,8 +365,13 @@ mod tests {
     fn all_boards_match_their_parts() {
         assert_eq!(boards_for("STM32H533RET6").len(), 1);
         assert_eq!(boards_for("STM32C5A3ZGT6").len(), 1);
-        // H523 (compiled part) is NOT H533 — different board.
-        assert!(boards_for("STM32H523RET6").is_empty());
+        // The MB1814 Nucleo-64 hosts any LQFP64 H5, so the H533RE profile also
+        // covers our inventory's pin-compatible H523RE (and the H503RB variant).
+        assert_eq!(boards_for("STM32H523RET6").len(), 1, "H523 shares the MB1814 board map");
+        assert_eq!(boards_for("STM32H523RET6")[0].name, "NUCLEO-H533RE");
+        assert_eq!(boards_for("STM32H503RBT6").len(), 1, "H503 is the other MB1814 variant");
+        // …but only in LQFP64 — a bigger-package H5 (Nucleo-144 MB1404) is not this board.
+        assert!(boards_for("STM32H563ZIT6").is_empty(), "H563Z (LQFP144) is a different board");
         // Every board reserves SWD.
         for b in [&NUCLEO_G474RE, &NUCLEO_H533RE, &NUCLEO_C5A3ZG] {
             assert!(b.find(PinId { port: 'A', num: 13 }).is_some(), "{} reserves SWDIO", b.name);
