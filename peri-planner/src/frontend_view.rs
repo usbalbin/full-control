@@ -370,7 +370,7 @@ pub fn show(
         );
     }
     ui.separator();
-    ui.label(RichText::new("Click any pin to reserve it (removed from the plan, then re-solved).").weak().small());
+    ui.label(RichText::new("Each row is a differential pair. Use ⊘ next to a pin to reserve it for something else (removed from the plan, then re-solved).").weak().small());
 
     // ---- Pair table. Collect a click into a local, apply after the loop. ----
     let mut reserve: Option<PinId> = None;
@@ -450,18 +450,23 @@ fn show_applied(ui: &mut egui::Ui, applied: &[(PinId, String, String)]) -> Optio
     action
 }
 
-/// Render one channel as a row of chips; returns true if its pin was clicked
-/// (to be reserved). `board`, when set, adds the pin's Arduino label and a caveat
+/// Render one channel as a row of chips; returns true if the user asked to
+/// reserve its pin (via the explicit ⊘ affordance — the pin label itself is
+/// non-destructive). `board`, when set, adds the pin's Arduino label and a caveat
 /// warning if the pin is one the board normally uses.
 fn channel_cell(ui: &mut egui::Ui, c: &ChannelPlan, board: Option<&'static BoardProfile>) -> bool {
-    let mut clicked = false;
+    let mut reserve = false;
     ui.horizontal(|ui| {
+        // The pin name is a plain, non-destructive label — clicking it does nothing
+        // surprising. Reserving is an explicit, discrete action (the ⊘ button).
+        ui.label(RichText::new(c.pin.name()).color(PIN_COL).strong())
+            .on_hover_text("Assigned input pin — use ⊘ to reserve it for something else and re-solve");
         if ui
-            .add(egui::Button::new(RichText::new(c.pin.name()).color(PIN_COL).strong()).small().frame(false))
-            .on_hover_text("Click to reserve this pin for something else and re-solve")
+            .add(egui::Button::new(RichText::new("⊘").color(DIM)).small().frame(false))
+            .on_hover_text("Reserve this pin for something else and re-solve")
             .clicked()
         {
-            clicked = true;
+            reserve = true;
         }
         if let Some(bp) = board.and_then(|b| b.find(c.pin)) {
             if let Some(lbl) = bp.arduino {
@@ -494,7 +499,7 @@ fn channel_cell(ui: &mut egui::Ui, c: &ChannelPlan, board: Option<&'static Board
                 .on_hover_text("This signal is also wired to this extra pin for the capability shown.");
         }
     });
-    clicked
+    reserve
 }
 
 /// A compact chip for one capability tap (an extra pin the signal is routed to).
