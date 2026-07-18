@@ -322,7 +322,13 @@ fn render_card(
                             Some(o) => format!("{} (used by {}.{})", p.name(), o.peripheral, o.role),
                             None => p.name(),
                         };
-                        if ui.selectable_label(locked == Some(pid), label).clicked() {
+                        // A pad owned by another signal is shown DISABLED (like the
+                        // other pickers) so a click can't silently steal it.
+                        let resp = ui.add_enabled(
+                            taken_by.is_none(),
+                            egui::Button::selectable(locked == Some(pid), label),
+                        );
+                        if resp.clicked() {
                             action = Some(ConverterAction::LockPin(sig, *p));
                         }
                     }

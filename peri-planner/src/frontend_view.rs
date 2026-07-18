@@ -190,34 +190,46 @@ pub fn show(
             set_weights(&mut st.cfg, FAVOR_PGA);
         }
     });
-    // Zero-cross detection: carve N pairs with a straddling comparator (COMP+ on
-    // one end, external COMP− on the other → fires on the differential crossing).
-    ui.horizontal(|ui| {
-        let max_zc = st.cfg.channels / 2;
-        if st.cfg.zero_cross_target > max_zc {
-            st.cfg.zero_cross_target = max_zc;
-        }
-        ui.label("Zero-cross pairs:")
-            .on_hover_text("Pairs to give a comparator straddling both ends (COMP+ / external COMP−) for differential zero-cross detection. Spends a comparator per pair and forces the pair onto a specific pin combo.");
-        ui.add(egui::Slider::new(&mut st.cfg.zero_cross_target, 0..=max_zc));
-        ui.separator();
-        // Zero-cross and ADC-diff both carve whole pairs, so together they can't
-        // exceed the pair budget — clamp ADC-diff to what zero-cross leaves, or the
-        // solver would silently drop the excess with no explanation.
-        let max_diff = max_zc.saturating_sub(st.cfg.zero_cross_target);
-        if st.cfg.adc_diff_target > max_diff {
-            st.cfg.adc_diff_target = max_diff;
-        }
-        ui.label("ADC hw-diff pairs:")
-            .on_hover_text("Pairs placed on an ADC IN/INN combo so DIFSEL differential mode is available: one zero-skew conversion reading (+ − −), toggleable with single-ended at runtime. Same ADC, so mutually exclusive with cross-ADC simultaneous sampling on that pair. Shares the pair budget with zero-cross.");
-        ui.add(egui::Slider::new(&mut st.cfg.adc_diff_target, 0..=max_diff));
-    });
-    // Capability taps: route a signal to extra pins for capabilities its primary
-    // pin lacks (zero-cross on any pair, a trigger/PGA, or a redundant ADC).
-    ui.horizontal(|ui| {
-        ui.label("Extra pins for taps:")
-            .on_hover_text("Route a signal to additional bonded pins (all high-Z analog inputs — paralleling on the PCB is fine) to gain capabilities its primary pin lacks: zero-cross on any pair (incl. full-PGA), a trigger, an opamp PGA (dual-range), or a redundant simultaneous ADC read. Costs one extra pin each.");
-        ui.add(egui::Slider::new(&mut st.cfg.tap_budget, 0..=16));
+    // Advanced objectives — all opt-in (default 0/off), so they're folded away to
+    // keep the two primary knobs above uncluttered. The header summarises what's on.
+    let adv_on = st.cfg.zero_cross_target > 0 || st.cfg.adc_diff_target > 0 || st.cfg.tap_budget > 0;
+    let adv_header = if adv_on {
+        format!(
+            "▸ Advanced — {} zero-cross · {} ADC hw-diff · {} tap pins",
+            st.cfg.zero_cross_target, st.cfg.adc_diff_target, st.cfg.tap_budget
+        )
+    } else {
+        "▸ Advanced (zero-cross · ADC hw-diff · capability taps)".to_string()
+    };
+    egui::CollapsingHeader::new(adv_header).default_open(adv_on).show(ui, |ui| {
+        // Zero-cross: carve N pairs with a straddling comparator (COMP+ on one end,
+        // external COMP− on the other → fires on the differential crossing).
+        ui.horizontal(|ui| {
+            let max_zc = st.cfg.channels / 2;
+            if st.cfg.zero_cross_target > max_zc {
+                st.cfg.zero_cross_target = max_zc;
+            }
+            ui.label("Zero-cross pairs:")
+                .on_hover_text("Pairs to give a comparator straddling both ends (COMP+ / external COMP−) for differential zero-cross detection. Spends a comparator per pair and forces the pair onto a specific pin combo.");
+            ui.add(egui::Slider::new(&mut st.cfg.zero_cross_target, 0..=max_zc));
+            ui.separator();
+            // Zero-cross and ADC-diff both carve whole pairs, so together they can't
+            // exceed the pair budget — clamp ADC-diff to what zero-cross leaves.
+            let max_diff = max_zc.saturating_sub(st.cfg.zero_cross_target);
+            if st.cfg.adc_diff_target > max_diff {
+                st.cfg.adc_diff_target = max_diff;
+            }
+            ui.label("ADC hw-diff pairs:")
+                .on_hover_text("Pairs placed on an ADC IN/INN combo so DIFSEL differential mode is available: one zero-skew conversion reading (+ − −), toggleable with single-ended at runtime. Same ADC, so mutually exclusive with cross-ADC simultaneous sampling on that pair. Shares the pair budget with zero-cross.");
+            ui.add(egui::Slider::new(&mut st.cfg.adc_diff_target, 0..=max_diff));
+        });
+        // Capability taps: route a signal to extra pins for capabilities its
+        // primary pin lacks (zero-cross on any pair, a trigger/PGA, or a redundant ADC).
+        ui.horizontal(|ui| {
+            ui.label("Extra pins for taps:")
+                .on_hover_text("Route a signal to additional bonded pins (all high-Z analog inputs — paralleling on the PCB is fine) to gain capabilities its primary pin lacks: zero-cross on any pair (incl. full-PGA), a trigger, an opamp PGA (dual-range), or a redundant simultaneous ADC read. Costs one extra pin each.");
+            ui.add(egui::Slider::new(&mut st.cfg.tap_budget, 0..=16));
+        });
     });
 
     // Reserved-pin chips. When a board is active, a reserved pin carries its
