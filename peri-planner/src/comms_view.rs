@@ -5,7 +5,7 @@
 
 use eframe::egui;
 
-use crate::g474::PeripheralKind;
+use crate::g474::{CanId, I2cId, PeripheralKind, SpiId, UartId, UsartId};
 use crate::pinout::{self, ChipVariant, Pin, Signal};
 use crate::requirements::{Assignment, Design, RequirementSpec};
 
@@ -92,41 +92,48 @@ fn render_card(
         }
     });
 
-    // Spec-level toggles that change which signals are claimed.
+    // Spec-level controls: an instance picker (so EVERY instance the chip has is
+    // reachable, not just the palette default) plus the optional-signal toggles.
     let mut new_spec: Option<RequirementSpec> = None;
     match spec {
         RequirementSpec::UseSpi { instance, needs_miso, needs_nss } => {
+            let mut inst = instance;
+            inst_combo(ui, req_idx, "SPI", SpiId::ALL, |x| x.number(), &mut inst);
             let mut m = needs_miso;
             let mut n = needs_nss;
             ui.checkbox(&mut m, "MISO");
             ui.checkbox(&mut n, "NSS");
-            if (m, n) != (needs_miso, needs_nss) {
-                new_spec = Some(RequirementSpec::UseSpi { instance, needs_miso: m, needs_nss: n });
+            if inst != instance || (m, n) != (needs_miso, needs_nss) {
+                new_spec = Some(RequirementSpec::UseSpi { instance: inst, needs_miso: m, needs_nss: n });
             }
         }
         RequirementSpec::UseI2c { instance, needs_smba } => {
+            let mut inst = instance;
+            inst_combo(ui, req_idx, "I2C", I2cId::ALL, |x| x.number(), &mut inst);
             let mut s = needs_smba;
             ui.checkbox(&mut s, "SMBA");
-            if s != needs_smba {
-                new_spec = Some(RequirementSpec::UseI2c { instance, needs_smba: s });
+            if inst != instance || s != needs_smba {
+                new_spec = Some(RequirementSpec::UseI2c { instance: inst, needs_smba: s });
             }
         }
         RequirementSpec::UseUsart { instance, flow_control, synchronous } => {
+            let mut inst = instance;
+            inst_combo(ui, req_idx, "USART", UsartId::ALL, |x| x.number(), &mut inst);
             let mut f = flow_control;
             let mut s = synchronous;
             ui.checkbox(&mut f, "CTS/RTS");
             ui.checkbox(&mut s, "CK (sync)");
-            if (f, s) != (flow_control, synchronous) {
-                new_spec = Some(RequirementSpec::UseUsart {
-                    instance, flow_control: f, synchronous: s,
-                });
+            if inst != instance || (f, s) != (flow_control, synchronous) {
+                new_spec = Some(RequirementSpec::UseUsart { instance: inst, flow_control: f, synchronous: s });
             }
         }
         RequirementSpec::UseUart { instance, flow_control } => {
+            let mut inst = instance;
+            inst_combo(ui, req_idx, "UART", UartId::ALL, |x| x.number(), &mut inst);
             let mut f = flow_control;
             ui.checkbox(&mut f, "CTS/RTS");
-            if f != flow_control {
-                new_spec = Some(RequirementSpec::UseUart { instance, flow_control: f });
+            if inst != instance || f != flow_control {
+                new_spec = Some(RequirementSpec::UseUart { instance: inst, flow_control: f });
             }
         }
         RequirementSpec::UseLpuart { instance, flow_control } => {
@@ -134,6 +141,13 @@ fn render_card(
             ui.checkbox(&mut f, "CTS/RTS");
             if f != flow_control {
                 new_spec = Some(RequirementSpec::UseLpuart { instance, flow_control: f });
+            }
+        }
+        RequirementSpec::UseCan { instance } => {
+            let mut inst = instance;
+            inst_combo(ui, req_idx, "FDCAN", CanId::ALL, |x| x.number(), &mut inst);
+            if inst != instance {
+                new_spec = Some(RequirementSpec::UseCan { instance: inst });
             }
         }
         _ => {}
@@ -154,6 +168,26 @@ fn render_card(
         }
     }
     action
+}
+
+/// Instance picker: a combo listing every instance of a peripheral kind (from its
+/// typed `ALL`), so each is reachable — the palette only seeds one. Mutates `sel`.
+fn inst_combo<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    req_idx: usize,
+    prefix: &str,
+    all: &[T],
+    num: impl Fn(T) -> u8,
+    sel: &mut T,
+) {
+    egui::ComboBox::from_id_salt((prefix, req_idx))
+        .selected_text(format!("{prefix}{}", num(*sel)))
+        .width(76.0)
+        .show_ui(ui, |ui| {
+            for &id in all {
+                ui.selectable_value(sel, id, format!("{prefix}{}", num(id)));
+            }
+        });
 }
 
 fn signals_of(asn: Option<&Assignment>) -> Vec<Signal> {
