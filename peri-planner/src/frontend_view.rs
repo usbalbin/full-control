@@ -58,21 +58,28 @@ pub struct FrontEndState {
     pub board: Option<&'static BoardProfile>,
     pub connector: Connector,
     key: Option<MemoKey>,
-    /// The reservation set that produced the cached `plan`, kept alongside `key`
-    /// so a memo hit is a by-value compare with no per-frame clone.
+    /// The reservation / allocation sets that produced the cached `plan`, kept
+    /// alongside `key` so a memo hit is a by-value compare with no per-frame clone.
     key_exclude: BTreeSet<PinId>,
+    key_allocated: BTreeSet<PinId>,
     plan: FrontEndPlan,
 }
 
 impl FrontEndState {
-    /// Re-solve iff any input (chip, footprint, config, reservations, board)
-    /// changed. When a board is active the usable set is its connector's pins.
-    fn ensure(&mut self, raw: &'static RawMcuData, footprint: Option<&'static PinoutRecord>) {
+    /// Re-solve iff any input changed. `allocated` = pins the rest of the active
+    /// design already commits (from the unified PinPlan) — the planner treats them
+    /// as off-limits, exactly like a user reservation.
+    fn ensure(
+        &mut self,
+        raw: &'static RawMcuData,
+        footprint: Option<&'static PinoutRecord>,
+        allocated: &BTreeSet<PinId>,
+    ) {
         let fp = footprint.map(|r| r as *const PinoutRecord as usize).unwrap_or(0);
         let board_ptr = self.board.map_or(0, |b| b as *const BoardProfile as usize);
         let key: MemoKey = (raw as *const RawMcuData as usize, fp, self.cfg, board_ptr, self.connector);
-        // Cheap tuple compare + a by-value set compare (no allocation on a hit).
-        if self.key == Some(key) && self.key_exclude == self.exclude {
+        // Cheap tuple compare + by-value set compares (no allocation on a hit).
+        if self.key == Some(key) && self.key_exclude == self.exclude && self.key_allocated == *allocated {
             return;
         }
         let bonded: BTreeSet<PinId> = match footprint {
@@ -83,10 +90,13 @@ impl FrontEndState {
             Some(b) => b.usable_pins(self.connector, &bonded),
             None => bonded,
         };
-        let eff: BTreeSet<PinId> = base.difference(&self.exclude).copied().collect();
+        // Off-limits = user reservations ∪ pins already allocated elsewhere.
+        let eff: BTreeSet<PinId> =
+            base.iter().filter(|p| !self.exclude.contains(p) && !allocated.contains(p)).copied().collect();
         self.plan = plan(raw, Some(&eff), self.cfg);
         self.key = Some(key);
         self.key_exclude = self.exclude.clone(); // clone only on a miss
+        self.key_allocated = allocated.clone();
     }
 }
 
@@ -95,6 +105,7 @@ pub fn show(
     raw: &'static RawMcuData,
     footprint: Option<&'static PinoutRecord>,
     st: &mut FrontEndState,
+    allocated: &[(PinId, String)],
 ) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{} — multi-channel front-end planner", raw.name)).strong());
@@ -241,9 +252,22 @@ pub fn show(
         });
     }
 
-    // Solve (memoized) and take a cheap copy so the borrow is released for the
-    // interactive exclude-clicks below.
-    st.ensure(raw, footprint);
+    // Pins already committed by the rest of the design (comms/timers/fabric/…) —
+    // the planner respects them; shown read-only so it's clear WHY they're gone.
+    let allocated_set: BTreeSet<PinId> = allocated.iter().map(|(p, _)| *p).collect();
+    if !allocated.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Used elsewhere (respected):").weak().small());
+            for (p, owner) in allocated {
+                ui.label(RichText::new(p.name()).color(DIM).small())
+                    .on_hover_text(format!("allocated to {owner} — free it in that view to use it here"));
+            }
+        });
+    }
+
+    // Solve (memoized) and take a cheap copy (small: ≤ channels/2 pairs) so the
+    // borrow is released for the interactive exclude-clicks below.
+    st.ensure(raw, footprint, &allocated_set);
     let p = st.plan.clone();
     let cel = &p.ceiling;
 

@@ -155,6 +155,18 @@ impl Project {
         crate::pin_plan::assign_dma(&mut plan, self.package.descriptor());
         plan
     }
+
+    /// Pins the active design already commits to a peripheral, with an owner
+    /// label — derived from the unified [`PinPlan`] so it works for EVERY family.
+    /// The front-end planner treats these as reserved so it plans AROUND what the
+    /// comms / timers / fabric / converter views have already allocated.
+    pub(crate) fn allocated_pins(&self) -> Vec<(crate::mcu_pinout::PinId, String)> {
+        self.to_pin_plan()
+            .placements
+            .iter()
+            .filter_map(|pl| pl.pin.map(|p| (p, format!("{}.{}", pl.signal.peripheral, pl.signal.role))))
+            .collect()
+    }
 }
 
 /// The whole persisted project set (one RON blob). Save-compat with the
@@ -1162,6 +1174,13 @@ impl eframe::App for PeriPlannerApp {
             }
         }
 
+        // Pins the rest of the active design already commits — the front-end
+        // planner respects these (computed once here, only when that view is up, so
+        // the per-family lowering isn't paid on other tabs). Owned Vec: the &self
+        // borrow ends immediately, leaving the design models free to mutate below.
+        let allocated: Vec<(crate::mcu_pinout::PinId, String)> =
+            if self.view == ViewMode::FrontEnd { self.active.allocated_pins() } else { Vec::new() };
+
         // Any-STM32 (arbitrary catalog part) mode: the SAME chrome as the planner,
         // but the chip is a lineup-descriptor part with the generic, editable
         // planner (Peripherals / Pin-AF locks) + analysis views (Analog + package
@@ -1220,6 +1239,7 @@ impl eframe::App for PeriPlannerApp {
                     desc.raw,
                     crate::phys_pinout::best_footprint(desc.name, ""),
                     frontend_state,
+                    &allocated,
                 ),
                 ViewMode::Catalog => {
                     open = crate::catalog_view::show(
@@ -1325,6 +1345,7 @@ impl eframe::App for PeriPlannerApp {
                             descriptor.raw,
                             crate::phys_pinout::best_footprint(package.name(), package.package_label()),
                             frontend_state,
+                            &allocated,
                         );
                     }
                     ViewMode::Catalog => {
@@ -2124,6 +2145,7 @@ impl eframe::App for PeriPlannerApp {
                             self.active.package.package_label(),
                         ),
                         &mut self.frontend_state,
+                        &allocated,
                     );
                 }
                 // Non-G474 views; never selectable while the G474 planner is active.
