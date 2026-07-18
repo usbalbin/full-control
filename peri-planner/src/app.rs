@@ -1218,14 +1218,16 @@ impl eframe::App for PeriPlannerApp {
         // The front-end's own committed allocations (drives its frozen view).
         let fe_applied: Vec<(crate::mcu_pinout::PinId, String, String)> =
             if self.view == ViewMode::FrontEnd { self.active.frontend_applied.clone() } else { Vec::new() };
-        // The front-end's committed pins, as `(pin, owner)`, overlaid on the
-        // Package/pin-map drawing so a chip shows the front-end's channels — the one
-        // cross-source a single-family view otherwise can't see.
-        let ledger_overlay: Vec<(crate::mcu_pinout::PinId, String)> = if self.view == ViewMode::Package {
-            self.active.frontend_applied.iter().map(|(p, per, r)| (*p, format!("{per}.{r}"))).collect()
-        } else {
-            Vec::new()
-        };
+        // The front-end's committed pins, as `(pin, owner)` — the shared ledger the
+        // single-family views otherwise can't see. Overlaid on the Package/pin-map
+        // drawing (so the chip shows the front-end's channels) AND fed to the Comms /
+        // Timers pin pickers (so they refuse a pin the front-end already claimed).
+        let ledger_overlay: Vec<(crate::mcu_pinout::PinId, String)> =
+            if matches!(self.view, ViewMode::Package | ViewMode::Comms | ViewMode::Timers) {
+                self.active.frontend_applied.iter().map(|(p, per, r)| (*p, format!("{per}.{r}"))).collect()
+            } else {
+                Vec::new()
+            };
         // Captured from the front-end view (Apply / Clear), applied after render.
         let mut fe_action: Option<crate::frontend_view::FrontEndAction> = None;
 
@@ -2089,7 +2091,7 @@ impl eframe::App for PeriPlannerApp {
                     }
                 }
                 ViewMode::Comms => {
-                    let action = crate::comms_view::show(ui, &self.active.design, self.active.variant);
+                    let action = crate::comms_view::show(ui, &self.active.design, self.active.variant, &ledger_overlay);
                     if let Some(a) = action {
                         use crate::comms_view::CommsAction;
                         match a {
@@ -2101,7 +2103,7 @@ impl eframe::App for PeriPlannerApp {
                     }
                 }
                 ViewMode::Timers => {
-                    let action = crate::timers_view::show(ui, &self.active.design, self.active.variant);
+                    let action = crate::timers_view::show(ui, &self.active.design, self.active.variant, &ledger_overlay);
                     if let Some(a) = action {
                         use crate::timers_view::TimersAction;
                         match a {

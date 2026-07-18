@@ -20,7 +20,12 @@ pub enum TimersAction {
     ClearPin(Signal),
 }
 
-pub fn show(ui: &mut egui::Ui, design: &Design, variant: ChipVariant) -> Option<TimersAction> {
+pub fn show(
+    ui: &mut egui::Ui,
+    design: &Design,
+    variant: ChipVariant,
+    reserved: &[(crate::mcu_pinout::PinId, String)],
+) -> Option<TimersAction> {
     let mut action: Option<TimersAction> = None;
 
     ui.horizontal(|ui| {
@@ -48,7 +53,7 @@ pub fn show(ui: &mut egui::Ui, design: &Design, variant: ChipVariant) -> Option<
             for i in active {
                 ui.allocate_ui(egui::vec2(300.0, 0.0), |ui| {
                     ui.group(|ui| {
-                        if let Some(a) = render_card(ui, design, variant, i) {
+                        if let Some(a) = render_card(ui, design, variant, i, reserved) {
                             action = Some(a);
                         }
                     });
@@ -65,6 +70,7 @@ fn render_card(
     design: &Design,
     variant: ChipVariant,
     req_idx: usize,
+    reserved: &[(crate::mcu_pinout::PinId, String)],
 ) -> Option<TimersAction> {
     let mut action: Option<TimersAction> = None;
     let RequirementSpec::UseTim {
@@ -235,7 +241,7 @@ fn render_card(
     if *ae { signals.push(Signal::TimEtr(*ai)); }
 
     for sig in signals {
-        if let Some(a) = render_pin_row(ui, design, variant, sig) {
+        if let Some(a) = render_pin_row(ui, design, variant, sig, reserved) {
             action = Some(a);
         }
     }
@@ -252,6 +258,7 @@ fn render_pin_row(
     design: &Design,
     variant: ChipVariant,
     signal: Signal,
+    reserved: &[(crate::mcu_pinout::PinId, String)],
 ) -> Option<TimersAction> {
     let mut action: Option<TimersAction> = None;
     let all_cands = pinout::pins_for(signal, variant);
@@ -276,11 +283,17 @@ fn render_pin_row(
                     action = Some(TimersAction::ClearPin(signal));
                 }
                 for p in &all_cands {
-                    let taken_by_other = !cands.contains(p) && Some(*p) != current;
-                    let owner = taken_by_other
-                        .then(|| design.occupant_of(*p))
-                        .flatten()
-                        .map(|o| format!("{}.{}", o.peripheral, o.role));
+                    // Respect pins the front-end planner has claimed (shared ledger).
+                    let fe_owner =
+                        crate::package_view::owner_of(reserved, *p).filter(|_| Some(*p) != current);
+                    let taken_by_other =
+                        fe_owner.is_some() || (!cands.contains(p) && Some(*p) != current);
+                    let owner = fe_owner.map(str::to_owned).or_else(|| {
+                        taken_by_other
+                            .then(|| design.occupant_of(*p))
+                            .flatten()
+                            .map(|o| format!("{}.{}", o.peripheral, o.role))
+                    });
                     let label = match (&owner, taken_by_other) {
                         (Some(o), _) => format!("{} — used by {o}", p.name()),
                         (None, true) => format!("{} (taken)", p.name()),

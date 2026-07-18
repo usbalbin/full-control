@@ -463,6 +463,14 @@ pub fn show(
 /// the view doesn't model, or the front-end planner's Applied channels — gets a
 /// muted "allocated elsewhere" mark with the owner in its tooltip. So the chip
 /// drawing shows EVERY committed pin, not just this view's private model.
+/// The owner (if any) that a shared-ledger `allocations` list assigns to `pin` —
+/// the single lookup every family view uses to name a pin taken by the front-end
+/// planner (or another source) instead of showing an anonymous "(taken)".
+pub fn owner_of(allocations: &[(crate::mcu_pinout::PinId, String)], pin: Pin) -> Option<&str> {
+    let pid = crate::mcu_pinout::PinId { port: pin.port, num: pin.num };
+    allocations.iter().find(|(p, _)| *p == pid).map(|(_, owner)| owner.as_str())
+}
+
 pub fn overlay_allocations(
     paints: &mut HashMap<Pin, PinPaint>,
     allocations: &[(crate::mcu_pinout::PinId, String)],
@@ -1295,6 +1303,17 @@ mod tests {
         // An absent pin is inserted + marked.
         assert!(paints.contains_key(&Pin::new('B', 3)));
         assert_eq!(paints[&Pin::new('B', 3)].sublabel.as_deref(), Some("◆"));
+    }
+
+    #[test]
+    fn owner_of_finds_the_ledger_owner_for_a_pin() {
+        let alloc = vec![
+            (PinId { port: 'A', num: 0 }, "ADC1.IN1".to_string()),
+            (PinId { port: 'B', num: 3 }, "OPAMP1.VINP".to_string()),
+        ];
+        assert_eq!(owner_of(&alloc, Pin::new('A', 0)), Some("ADC1.IN1"));
+        assert_eq!(owner_of(&alloc, Pin::new('B', 3)), Some("OPAMP1.VINP"));
+        assert_eq!(owner_of(&alloc, Pin::new('C', 7)), None);
     }
 
     #[test]
