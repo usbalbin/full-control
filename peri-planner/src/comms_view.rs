@@ -270,7 +270,15 @@ fn render_pin_row(
                 }
                 for p in &all_cands {
                     let taken_by_other = !cands.contains(p) && Some(*p) != current;
-                    let label = if taken_by_other { format!("{} (taken)", p.name()) } else { p.name() };
+                    let owner = taken_by_other
+                        .then(|| design.occupant_of(*p))
+                        .flatten()
+                        .map(|o| format!("{}.{}", o.peripheral, o.role));
+                    let label = match (&owner, taken_by_other) {
+                        (Some(o), _) => format!("{} — used by {o}", p.name()),
+                        (None, true) => format!("{} (taken)", p.name()),
+                        (None, false) => p.name(),
+                    };
                     if ui
                         .add_enabled(
                             !taken_by_other,

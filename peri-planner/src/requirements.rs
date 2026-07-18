@@ -1672,6 +1672,14 @@ impl Design {
     }
     pub fn has_pins(&self) -> bool { !self.pin_assignments.is_empty() }
 
+    /// Which locked (peripheral, role) owns `pin`, if any — the reverse of
+    /// [`Self::pinned`]. Lets a picker name the occupant ("used by SPI1.SCK")
+    /// instead of an anonymous "(taken)".
+    pub fn occupant_of(&self, pin: crate::pinout::Pin) -> Option<&crate::mcu_pinout::OwnedSignal> {
+        let pid = crate::mcu_pinout::PinId { port: pin.port, num: pin.num };
+        self.pin_assignments.iter().find(|(_, p)| **p == pid).map(|(o, _)| o)
+    }
+
     /// Reconstruct the `Signal`-keyed lock view from the owned storage, for the
     /// typed pin-candidate / conflict helpers.
     fn pin_locks(
@@ -2741,6 +2749,19 @@ mod tests {
             .any(|o| o.peripheral == "SPI1" && o.role == "MOSI"));
         d.clear_pin(sig);
         assert!(d.pinned(sig).is_none() && !d.has_pins());
+    }
+
+    #[test]
+    fn occupant_of_names_the_locking_role() {
+        use crate::pinout::{Pin, Signal};
+        let mut d = Design::default();
+        let pin = Pin::new('A', 7);
+        assert!(d.occupant_of(pin).is_none(), "unlocked pin has no occupant");
+        d.set_pin(Signal::SpiMosi(crate::g474::SpiId::Spi1), pin);
+        let o = d.occupant_of(pin).expect("pin is now occupied");
+        assert_eq!((o.peripheral.as_str(), o.role.as_str()), ("SPI1", "MOSI"));
+        // A different, unlocked pin is still free.
+        assert!(d.occupant_of(Pin::new('B', 5)).is_none());
     }
 }
 
