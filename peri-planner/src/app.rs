@@ -276,6 +276,9 @@ pub struct PeriPlannerApp {
     /// otherwise-silent actions like the Export / Gen-firmware clipboard copy give
     /// visible feedback. Ephemeral.
     toast: Option<(String, f64)>,
+    /// Whether the first-run "getting started" banner has been dismissed. Persisted
+    /// (its own storage key) so it shows once for a new user and then stays gone.
+    onboarding_dismissed: bool,
 }
 
 impl Default for PeriPlannerApp {
@@ -304,6 +307,7 @@ impl Default for PeriPlannerApp {
             dropin_focus: None,
             corrupt_blob: None,
             toast: None,
+            onboarding_dismissed: false,
         }
     }
 }
@@ -315,6 +319,9 @@ impl PeriPlannerApp {
             // The view (ephemeral, global) restores regardless of project source.
             if let Some(v) = eframe::get_value::<ViewMode>(storage, "peri_planner_view_v1") {
                 slf.view = v;
+            }
+            if let Some(d) = eframe::get_value::<bool>(storage, "peri_planner_onboarded_v1") {
+                slf.onboarding_dismissed = d;
             }
             // `get_value` returns None on a PARSE error too, not just absence — so
             // distinguish via the raw string before deciding what to do.
@@ -704,6 +711,38 @@ impl PeriPlannerApp {
                     });
             });
         ctx.request_repaint(); // animate the countdown to expiry
+    }
+
+    /// First-run "getting started" banner: the family-agnostic four-step workflow,
+    /// shown at the very top until the user dismisses it (then persisted off). A
+    /// full-width strip so a new user sees the arc of the tool before diving in.
+    fn render_onboarding(&mut self, ctx: &egui::Context) {
+        if self.onboarding_dismissed {
+            return;
+        }
+        egui::TopBottomPanel::top("onboarding_banner").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Getting started:").strong());
+                ui.label(
+                    egui::RichText::new(
+                        "①\u{2002}Pick an MCU (top bar)\u{2002}→\u{2002}②\u{2002}Declare what you need \
+                         (Peripherals / Power fabric / Comms)\u{2002}→\u{2002}③\u{2002}Place pins on the \
+                         package or let the Front-end planner do it\u{2002}→\u{2002}④\u{2002}Export or Gen \
+                         firmware",
+                    )
+                    .weak(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Got it ✕")
+                        .on_hover_text("Dismiss this — you can always explore the tabs above.")
+                        .clicked()
+                    {
+                        self.onboarding_dismissed = true;
+                    }
+                });
+            });
+        });
     }
 
     /// A persistent, family-agnostic status line: active chip + design counts +
@@ -1232,11 +1271,14 @@ impl eframe::App for PeriPlannerApp {
         eframe::set_value(storage, PROJECTS_KEY, &blob);
         // The view is ephemeral/global (shared across projects), kept separate.
         eframe::set_value(storage, "peri_planner_view_v1", &self.view);
+        eframe::set_value(storage, "peri_planner_onboarded_v1", &self.onboarding_dismissed);
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // A transient status toast survives across every branch/early-return below.
         self.render_toast(ctx);
+        // First-run guidance strip (persisted-off once dismissed), above everything.
+        self.render_onboarding(ctx);
 
         // Keep the ephemeral asset descriptor in lockstep with the (persisted)
         // active `asset_chip` — covers reload of a saved any-STM32 chip and any
