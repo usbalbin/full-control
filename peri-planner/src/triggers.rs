@@ -182,7 +182,7 @@ mod tests {
         // ADC can be triggered by HRTIM ADC triggers and by TIMx.
         let adc = adc_trigger_sources(raw);
         assert!(adc.iter().any(|s| s.starts_with("HRTIM_ADC_TRG")));
-        assert!(adc.iter().any(|s| *s == "TIM1_TRGO"));
+        assert!(adc.contains(&"TIM1_TRGO"));
         // Sorted + deduped.
         assert!(adc.windows(2).all(|w| w[0] != w[1]));
     }
@@ -192,7 +192,7 @@ mod tests {
         // The point of the module: non-G474 families light up with NO new code.
         let raw = crate::mcu::Package::H523R.raw();
         let dac = dac_trigger_sources(raw);
-        assert!(dac.iter().any(|s| *s == "TIM1_TRGO"), "H523 DAC trigger from TIM1");
+        assert!(dac.contains(&"TIM1_TRGO"), "H523 DAC trigger from TIM1");
         assert!(dac.iter().any(|s| s.starts_with("LPTIM")), "H523 DAC trigger from LPTIM");
     }
 }
