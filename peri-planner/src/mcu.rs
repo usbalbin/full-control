@@ -301,10 +301,10 @@ pub struct ChipFabric {
     /// routed to an advanced-timer break input — the hardware over-current
     /// path for a timer-PWM converter.
     pub comp_to_tim_break: &'static [(u8, u8, u8)],
-    /// (trigger-source name e.g. "TIM1_CC1", &[adc instances]). Display-only.
-    pub tim_to_adc_trigger: &'static [(&'static str, &'static [u8])],
-    /// (trigger-source name e.g. "TIM6_TRGO", dac instance). Display-only.
-    pub tim_to_dac_trigger: &'static [(&'static str, u8)],
+    // NB: TIM/HRTIM -> ADC/DAC trigger routing is NOT stored here — it is
+    // interpreted live from the per-peripheral `RawTrigger` data by the
+    // `crate::triggers` module (data-driven, present for every extracted family),
+    // rather than duplicated into a per-chip static table.
 }
 
 impl ChipFabric {
@@ -401,8 +401,6 @@ const G4_FABRIC: ChipFabric = ChipFabric {
     crossbar_to_adc_trigger: crate::fabric_data::G4_CROSSBAR_TO_ADC_TRIGGER,
     // G4 uses the HRTIM fabric above, not the timer-based edges.
     comp_to_tim_break: &[],
-    tim_to_adc_trigger: &[],
-    tim_to_dac_trigger: &[],
 };
 
 /// The STM32C531 analog fabric, hand-cited from RM0522 (see `fabric_data_c5`).
@@ -415,8 +413,6 @@ const C5_FABRIC: ChipFabric = ChipFabric {
     comp_to_flt: &[],
     crossbar_to_adc_trigger: &[],
     comp_to_tim_break: crate::fabric_data_c5::C5_COMP_TO_TIM_BREAK,
-    tim_to_adc_trigger: &[],
-    tim_to_dac_trigger: &[],
 };
 
 /// Build the descriptor's `edges` (DAC->COMP) from a fabric's numeric table.

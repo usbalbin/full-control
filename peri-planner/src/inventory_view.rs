@@ -18,6 +18,53 @@ pub fn show(ui: &mut egui::Ui, mcu: &McuDescriptor) {
             render_comms(&mut cols[1], mcu);
             render_fabric(&mut cols[1], mcu);
         });
+        render_triggers(ui, mcu);
+    });
+}
+
+/// What can start an ADC conversion / step the DAC — interpreted live from the
+/// descriptor's raw trigger routing (data-driven, so it works for every extracted
+/// family, not just G474). Hidden entirely when the part carries no trigger data.
+fn render_triggers(ui: &mut egui::Ui, mcu: &McuDescriptor) {
+    use crate::triggers::{routes, TriggerTarget};
+    let all = routes(mcu.raw);
+    if all.is_empty() {
+        return;
+    }
+    ui.group(|ui| {
+        ui.label(egui::RichText::new("Trigger routing").strong());
+        ui.label(
+            egui::RichText::new(
+                "Which event can start a conversion / step the DAC — hover a source for its exact events.",
+            )
+            .weak()
+            .small(),
+        );
+        render_trigger_group(ui, "ADC conversion", &all, TriggerTarget::is_adc);
+        render_trigger_group(ui, "DAC", &all, TriggerTarget::is_dac);
+    });
+}
+
+fn render_trigger_group(
+    ui: &mut egui::Ui,
+    label: &str,
+    all: &[crate::triggers::TriggerRoute],
+    want: fn(crate::triggers::TriggerTarget) -> bool,
+) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut by_peri: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for r in all.iter().filter(|r| want(r.target)) {
+        by_peri.entry(r.source_peripheral).or_default().insert(r.source);
+    }
+    if by_peri.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(format!("  {label} ←")).weak());
+        for (peri, events) in &by_peri {
+            let detail = events.iter().copied().collect::<Vec<_>>().join("\n");
+            ui.label(*peri).on_hover_text(detail);
+        }
     });
 }
 

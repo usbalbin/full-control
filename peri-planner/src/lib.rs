@@ -37,6 +37,7 @@ pub mod requirements;
 pub mod select;
 pub mod solver;
 pub mod timers_view;
+pub mod triggers;
 pub mod waveform_view;
 
 #[cfg(target_arch = "wasm32")]
