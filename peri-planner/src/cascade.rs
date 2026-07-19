@@ -52,11 +52,11 @@ fn first_free_alt(
     exclude: PinId,
 ) -> Option<PinId> {
     let sig = sig_id(raw, occupant.0, occupant.1)?;
-    let occ_owned = owned(occupant.0, occupant.1);
     pins_for(raw, sig).into_iter().find(|&p| {
-        p != exclude
-            && design.occupant_of(p).is_none()
-            && ledger.is_free_for(p, &occ_owned)
+        // A relocation destination must be ENTIRELY free — of any design lock AND
+        // of any cross-source ledger claim. (Checking both: the ledger covers
+        // design locks when populated, but is empty in unit tests.)
+        p != exclude && design.occupant_of(p).is_none() && ledger.owner_of(p).is_none()
     })
 }
 
@@ -78,9 +78,21 @@ pub fn classify_move(
     if design.locked_pin(picked.0, picked.1) == Some(target) {
         return MoveImpact::Direct;
     }
-    // A sibling design lock on the target → try to relocate it (cascade).
+    // A sibling design lock on the target → try to relocate it (cascade). BUT a
+    // cascade can only ever free OUR sibling's own lock — never a cross-source
+    // claim (front-end / another surface) on the same physical pin. If the shared
+    // ledger names a DIFFERENT owner for this pin than the sibling we'd evict (and
+    // it isn't us), relocating the sibling wouldn't free it → Blocked by that owner.
     if let Some(occ) = design.occupant_of(target).filter(|o| *o != picked) {
         let occ = (occ.0.to_string(), occ.1.to_string());
+        if let Some(o) = ledger.owner_of(target) {
+            let lo = (o.signal.peripheral.as_str(), o.signal.role.as_str());
+            if lo != (occ.0.as_str(), occ.1.as_str()) && lo != picked {
+                return MoveImpact::Blocked {
+                    occupant: (o.signal.peripheral.clone(), o.signal.role.clone()),
+                };
+            }
+        }
         return match first_free_alt(raw, design, ledger, (&occ.0, &occ.1), target) {
             Some(to) => MoveImpact::Cascade { evict: occ, to },
             None => MoveImpact::Blocked { occupant: occ },
@@ -195,6 +207,43 @@ mod tests {
                 assert_eq!(occupant, (evictee.peripheral.to_string(), evictee.role.to_string()));
             }
             other => panic!("expected Blocked, got {other:?}"),
+        }
+    }
+
+    /// A `PinLedger` in which `(peripheral, role)` (a front-end channel) owns `pin`.
+    fn front_end_ledger(pin: PinId, sig: (&str, &str)) -> PinLedger {
+        use crate::pin_plan::{PinOrigin, PinPlan, Placement, Target};
+        let owned_sig = OwnedSignal { peripheral: sig.0.into(), role: sig.1.into() };
+        let mut plan = PinPlan::empty(Target { package: "H523R".into(), family: "H5".into() });
+        plan.placements.push(Placement {
+            signal: owned_sig.clone(),
+            pin: Some(pin),
+            origin: PinOrigin::Locked,
+            af: None,
+            role_kind: crate::pin_plan::RoleKind::default(),
+            irqs: Vec::new(),
+            package_pin: None,
+            net: None,
+        });
+        let fe: std::collections::HashMap<PinId, OwnedSignal> = [(pin, owned_sig)].into_iter().collect();
+        PinLedger::from_plan(&plan, &fe)
+    }
+
+    #[test]
+    fn cross_source_ledger_owner_blocks_even_with_a_sibling_design_lock() {
+        // Regression for the double-book bug: a pin held by BOTH a sibling design
+        // lock (which could relocate) AND a front-end claim in the shared ledger
+        // must be Blocked by the front-end — a cascade can't free a cross-source pin.
+        let raw = raw();
+        let (placer, evictee, shared) = discover(raw);
+        let mut d = H523Design::new();
+        d.lock(evictee.peripheral, evictee.role, shared);
+        let ledger = front_end_ledger(shared, ("ADCX", "INY"));
+        match classify_move(raw, &d, &ledger, (placer.peripheral, placer.role), shared) {
+            MoveImpact::Blocked { occupant } => {
+                assert_eq!(occupant, ("ADCX".to_string(), "INY".to_string()));
+            }
+            other => panic!("expected Blocked by the front-end owner, got {other:?}"),
         }
     }
 

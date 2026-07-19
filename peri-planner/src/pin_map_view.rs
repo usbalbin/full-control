@@ -233,8 +233,13 @@ pub fn show(
             MoveImpact::Blocked { occupant } => (
                 BLOCKED_FILL,
                 "✕",
-                format!("blocked — {}.{} holds this pin with no free alternative", occupant.0, occupant.1),
-                false,
+                format!(
+                    "blocked — {}.{} holds this pin with no free alternative (click to pick it up instead)",
+                    occupant.0, occupant.1
+                ),
+                // Interactive so the click still reaches the handler: it can't place
+                // here, but it picks up the blocking occupant to move it out of the way.
+                true,
             ),
             MoveImpact::Unreachable => continue,
         };
