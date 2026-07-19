@@ -22,11 +22,15 @@ use crate::phys_pinout::PinoutRecord;
 use crate::pinout::Pin;
 
 const LOCKED_FILL: Color32 = Color32::from_rgb(70, 150, 95);
-const CAND_FILL: Color32 = Color32::from_rgb(70, 130, 200);
 const PICK_BORDER: Color32 = Color32::from_rgb(240, 240, 240);
 const GREEN: Color32 = Color32::from_rgb(110, 200, 130);
 const YELLOW: Color32 = Color32::from_rgb(210, 180, 80);
 const DIM: Color32 = Color32::from_gray(150);
+// Impact colours for the picked role's reachable pins (mirrors the G474 picker):
+// green = place directly, amber = cascade (moves the occupant), red = blocked.
+const DIRECT_FILL: Color32 = Color32::from_rgb(70, 160, 100);
+const CASCADE_FILL: Color32 = Color32::from_rgb(200, 160, 60);
+const BLOCKED_FILL: Color32 = Color32::from_rgb(180, 80, 80);
 
 fn as_pin(p: PinId) -> Pin {
     Pin::new(p.port, p.num)
@@ -40,33 +44,14 @@ fn static_sig(raw: &'static RawMcuData, peripheral: &str, role: &str) -> Option<
         .find(|s| s.peripheral == peripheral && s.role == role)
 }
 
-/// Reachable pins for `(peripheral, role)` that are free — or already locked to
-/// this same role. The pin-map's placement candidates (conflict-aware via the
-/// generic engine + the design's current locks).
-pub(crate) fn candidate_pins(
-    raw: &'static RawMcuData,
-    design: &H523Design,
-    peripheral: &str,
-    role: &str,
-) -> Vec<PinId> {
-    let Some(sig) = static_sig(raw, peripheral, role) else {
-        return Vec::new();
-    };
-    pins_for(raw, sig)
-        .into_iter()
-        .filter(|pin| match design.occupant_of(*pin) {
-            None => true,
-            Some((p, r)) => p == peripheral && r == role,
-        })
-        .collect()
-}
-
 /// One deferred edit produced during rendering (egui renders the immutable
 /// design, we apply after — same idiom as `peripherals_view`).
 enum Edit {
     Pick(String, String),
     Unpick,
-    Place(String, String, PinId),
+    /// Place `(peripheral, role)` per the classified `impact` (Direct or Cascade
+    /// — a Cascade also relocates the displaced occupant).
+    Move { peripheral: String, role: String, target: PinId, impact: crate::cascade::MoveImpact },
     Unlock(String, String),
 }
 
@@ -135,17 +120,18 @@ pub fn show(
         .map(|(pin, (p, r))| (pin, (p.to_string(), r.to_string())))
         .collect();
 
-    // Candidate pins for the picked role: reachable AND free (or already its own).
-    // The shared ledger's `is_free_for` folds in BOTH this design's own locks and
-    // every cross-source commitment (front-end / sibling views), while keeping the
-    // picked role's own pin a candidate — so placement here respects them all.
-    let candidates: Vec<PinId> = picked
+    // Impact-aware picker: for the picked role, classify EVERY reachable pin as
+    // Direct / Cascade / Blocked (via the generic `cascade` engine — which folds
+    // in this design's locks AND the shared ledger). This is the marquee upgrade
+    // for the descriptor-driven families: placing a role can now *displace* an
+    // occupant that has a free alternative, not just land on a free pin.
+    let impacts: HashMap<PinId, crate::cascade::MoveImpact> = picked
         .as_ref()
-        .map(|(p, r)| {
-            let me = crate::mcu_pinout::OwnedSignal { peripheral: p.clone(), role: r.clone() };
-            candidate_pins(raw, design, p, r)
+        .and_then(|(p, r)| static_sig(raw, p, r).map(|s| (p.clone(), r.clone(), s)))
+        .map(|(p, r, sig)| {
+            pins_for(raw, sig)
                 .into_iter()
-                .filter(|pid| ledger.is_free_for(*pid, &me))
+                .map(|pid| (pid, crate::cascade::classify_move(raw, design, ledger, (&p, &r), pid)))
                 .collect()
         })
         .unwrap_or_default();
@@ -211,8 +197,10 @@ pub fn show(
 
     if let Some((pp, pr)) = picked.clone() {
         ui.label(
-            egui::RichText::new(format!("Placing {pp}.{pr} — click a blue pin (or ✕/another role to cancel)"))
-                .color(CAND_FILL),
+            egui::RichText::new(format!(
+                "Placing {pp}.{pr} — green = place · amber = place & move the occupant · red = blocked (✕ or another role to cancel)"
+            ))
+            .color(GREEN),
         );
     }
 
@@ -229,19 +217,35 @@ pub fn show(
             },
         );
     }
-    for pid in &candidates {
-        // A self-locked pin is already painted green; leave it.
-        if taken.contains_key(pid) {
-            continue;
-        }
+    // Impact overlay for the picked role: colour every reachable pin by the
+    // consequence of placing here (overrides the plain-green occupied paint above,
+    // e.g. an occupied pin that CAN be cascaded turns amber).
+    for (pid, impact) in &impacts {
+        use crate::cascade::MoveImpact;
+        let (fill, sub, tip, interactive) = match impact {
+            MoveImpact::Direct => (DIRECT_FILL, "•", "place here".to_string(), true),
+            MoveImpact::Cascade { evict, to } => (
+                CASCADE_FILL,
+                "↔",
+                format!("place here — moves {}.{} to {}", evict.0, evict.1, to.name()),
+                true,
+            ),
+            MoveImpact::Blocked { occupant } => (
+                BLOCKED_FILL,
+                "✕",
+                format!("blocked — {}.{} holds this pin with no free alternative", occupant.0, occupant.1),
+                false,
+            ),
+            MoveImpact::Unreachable => continue,
+        };
         paints.insert(
             as_pin(*pid),
             PinPaint {
-                fill: CAND_FILL,
-                border: None,
-                sublabel: Some("•".into()),
-                tooltip: picked.as_ref().map(|(p, r)| format!("place {p}.{r} here")),
-                interactive: true,
+                fill,
+                border: (Some(*pid) == picked_pin).then(|| Stroke::new(2.0, PICK_BORDER)),
+                sublabel: Some(sub.into()),
+                tooltip: Some(tip),
+                interactive,
             },
         );
     }
@@ -257,15 +261,27 @@ pub fn show(
     if edit.is_none() {
         match crate::package_view::show_record(ui, record, &paints, &[]) {
             Some(Action::Click(clicked)) => {
+                use crate::cascade::MoveImpact;
                 let pid = PinId { port: clicked.port, num: clicked.num };
-                edit = Some(match (picked.clone(), taken.get(&pid)) {
-                    // A candidate for the picked role → place it there.
-                    (Some((p, r)), _) if candidates.contains(&pid) => Edit::Place(p, r, pid),
-                    // A locked pin → pick up its role (to move/inspect).
-                    (_, Some((p, r))) => Edit::Pick(p.clone(), r.clone()),
-                    // Anything else with a role picked → cancel.
-                    (Some(_), _) => Edit::Unpick,
-                    _ => return,
+                edit = Some(match picked.clone() {
+                    // A role is picked → act on the clicked pin's classified impact.
+                    Some((p, r)) => match impacts.get(&pid) {
+                        // Direct or Cascade → perform the (possibly-cascading) move.
+                        Some(imp @ (MoveImpact::Direct | MoveImpact::Cascade { .. })) => {
+                            Edit::Move { peripheral: p, role: r, target: pid, impact: imp.clone() }
+                        }
+                        // Blocked / unreachable → if the pin holds a role, pick it
+                        // up (to move it out of the way); otherwise cancel.
+                        _ => match taken.get(&pid) {
+                            Some((tp, tr)) => Edit::Pick(tp.clone(), tr.clone()),
+                            None => Edit::Unpick,
+                        },
+                    },
+                    // No role picked → clicking a locked pin picks up its role.
+                    None => match taken.get(&pid) {
+                        Some((tp, tr)) => Edit::Pick(tp.clone(), tr.clone()),
+                        None => return,
+                    },
                 });
             }
             Some(Action::ClickEmpty) => edit = Some(Edit::Unpick),
@@ -283,8 +299,8 @@ fn apply(design: &mut H523Design, picked: &mut Option<(String, String)>, edit: O
     match edit {
         Some(Edit::Pick(p, r)) => *picked = Some((p, r)),
         Some(Edit::Unpick) => *picked = None,
-        Some(Edit::Place(p, r, pin)) => {
-            design.lock(&p, &r, pin);
+        Some(Edit::Move { peripheral, role, target, impact }) => {
+            crate::cascade::apply_move(design, (&peripheral, &role), target, &impact);
             *picked = None;
         }
         Some(Edit::Unlock(p, r)) => {
@@ -297,31 +313,3 @@ fn apply(design: &mut H523Design, picked: &mut Option<(String, String)>, edit: O
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn candidate_pins_exclude_pins_taken_by_other_roles() {
-        let raw = crate::mcu::Package::H523R.raw();
-        let mut d = H523Design::new();
-        let cands0 = candidate_pins(raw, &d, "SPI1", "MOSI");
-        assert!(!cands0.is_empty(), "SPI1.MOSI has candidate pins on H523");
-        let taken = cands0[0];
-
-        // Taken by a DIFFERENT role -> no longer a candidate.
-        d.lock("USART1", "TX", taken);
-        assert!(!candidate_pins(raw, &d, "SPI1", "MOSI").contains(&taken));
-
-        // Locked to MOSI itself -> stays a candidate (its own placement).
-        d.unlock("USART1", "TX");
-        d.lock("SPI1", "MOSI", taken);
-        assert!(candidate_pins(raw, &d, "SPI1", "MOSI").contains(&taken));
-    }
-
-    #[test]
-    fn candidate_pins_empty_for_unknown_role() {
-        let raw = crate::mcu::Package::H523R.raw();
-        assert!(candidate_pins(raw, &H523Design::new(), "NOPE", "XYZ").is_empty());
-    }
-}
