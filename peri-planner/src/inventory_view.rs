@@ -27,7 +27,10 @@ pub fn show(ui: &mut egui::Ui, mcu: &McuDescriptor) {
 /// family, not just G474). Hidden entirely when the part carries no trigger data.
 fn render_triggers(ui: &mut egui::Ui, mcu: &McuDescriptor) {
     use crate::triggers::{routes, TriggerTarget};
-    let all = routes(mcu.raw);
+    // Families whose metapac drops triggers (C5) supply them via the fabric,
+    // extracted from CubeMX2; the rich families carry them in `raw` and add nothing.
+    let supplement = mcu.fabric.map(|f| f.adc_dac_triggers).unwrap_or(&[]);
+    let all = routes(mcu.raw, supplement);
     if all.is_empty() {
         return;
     }

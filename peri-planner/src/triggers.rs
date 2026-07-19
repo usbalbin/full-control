@@ -103,16 +103,22 @@ fn source_peripheral(source: &'static str) -> &'static str {
     }
 }
 
-/// Interpret every `RawTrigger` on this part into a structured route. Triggers
-/// are carried per-peripheral (the consuming mux input's peripheral — the ADC
-/// owns `ADC_EXT_TRG*`, the DAC owns `DAC_CHX_TRG*`), so this flattens them.
-pub fn routes(raw: &'static RawMcuData) -> Vec<TriggerRoute> {
-    raw.peripherals
-        .iter()
-        .flat_map(|p| p.triggers.iter())
-        .map(|t| {
-            let (target, slot) = classify_signal(t.signal);
-            TriggerRoute { target, slot, source: t.source, source_peripheral: source_peripheral(t.source) }
+/// Interpret every trigger on this part into a structured route. Triggers come
+/// from two sources, both `(signal, source)` verbatim: the per-peripheral metapac
+/// `RawTrigger` data (the consuming mux input's peripheral owns them — ADC owns
+/// `ADC_EXT_TRG*`, DAC owns `DAC_CHX_TRG*`), PLUS a `supplement` for families
+/// whose metapac drops triggers (C5 — from `ChipFabric.adc_dac_triggers`,
+/// extracted from CubeMX2). One family or the other populates them, never both.
+pub fn routes(
+    raw: &'static RawMcuData,
+    supplement: &[(&'static str, &'static str)],
+) -> Vec<TriggerRoute> {
+    let from_raw = raw.peripherals.iter().flat_map(|p| p.triggers.iter()).map(|t| (t.signal, t.source));
+    from_raw
+        .chain(supplement.iter().copied())
+        .map(|(signal, source)| {
+            let (target, slot) = classify_signal(signal);
+            TriggerRoute { target, slot, source, source_peripheral: source_peripheral(source) }
         })
         .collect()
 }
@@ -120,18 +126,28 @@ pub fn routes(raw: &'static RawMcuData) -> Vec<TriggerRoute> {
 /// The distinct source events that can trigger an ADC conversion (regular or
 /// injected), sorted by peripheral then event — the "what can start my ADC"
 /// answer for a converter designer.
-pub fn adc_trigger_sources(raw: &'static RawMcuData) -> Vec<&'static str> {
-    distinct_sources(raw, TriggerTarget::is_adc)
+pub fn adc_trigger_sources(
+    raw: &'static RawMcuData,
+    supplement: &[(&'static str, &'static str)],
+) -> Vec<&'static str> {
+    distinct_sources(raw, supplement, TriggerTarget::is_adc)
 }
 
 /// The distinct source events that can trigger the DAC (conversion or sawtooth
 /// step) — includes the HRTIM `reset`/`step` PCM-threshold paths on G4.
-pub fn dac_trigger_sources(raw: &'static RawMcuData) -> Vec<&'static str> {
-    distinct_sources(raw, TriggerTarget::is_dac)
+pub fn dac_trigger_sources(
+    raw: &'static RawMcuData,
+    supplement: &[(&'static str, &'static str)],
+) -> Vec<&'static str> {
+    distinct_sources(raw, supplement, TriggerTarget::is_dac)
 }
 
-fn distinct_sources(raw: &'static RawMcuData, want: fn(TriggerTarget) -> bool) -> Vec<&'static str> {
-    let mut v: Vec<&'static str> = routes(raw)
+fn distinct_sources(
+    raw: &'static RawMcuData,
+    supplement: &[(&'static str, &'static str)],
+    want: fn(TriggerTarget) -> bool,
+) -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = routes(raw, supplement)
         .into_iter()
         .filter(|r| want(r.target))
         .map(|r| r.source)
@@ -170,7 +186,7 @@ mod tests {
     #[test]
     fn g474_has_the_expected_adc_and_dac_trigger_data() {
         let raw = crate::mcu::Package::G474R.raw();
-        let all = routes(raw);
+        let all = routes(raw, &[]);
         assert!(!all.is_empty(), "G474 carries trigger data");
 
         // The CLAUDE.md fabric fact: HRTIM DAC reset/step drive the DAC.
@@ -180,7 +196,7 @@ mod tests {
             && r.source == "HRTIM_DAC_STEP_TRG2"));
 
         // ADC can be triggered by HRTIM ADC triggers and by TIMx.
-        let adc = adc_trigger_sources(raw);
+        let adc = adc_trigger_sources(raw, &[]);
         assert!(adc.iter().any(|s| s.starts_with("HRTIM_ADC_TRG")));
         assert!(adc.contains(&"TIM1_TRGO"));
         // Sorted + deduped.
@@ -188,10 +204,26 @@ mod tests {
     }
 
     #[test]
+    fn c531_triggers_come_from_the_cubemx2_supplement() {
+        // C5 metapac carries ZERO triggers; the whole point is that the ChipFabric
+        // supplement (extracted from CubeMX2) lights the view up anyway.
+        let raw = crate::mcu::Package::C531R.raw();
+        let sup = crate::fabric_data_c5::C5_ADC_DAC_TRIGGERS;
+        // Nothing from metapac alone…
+        assert!(routes(raw, &[]).is_empty(), "C5 metapac has no triggers");
+        // …but the supplement supplies TIM/LPTIM->ADC and ->DAC routing.
+        let adc = adc_trigger_sources(raw, sup);
+        assert!(adc.contains(&"TIM1_TRGO"), "C531 ADC trigger from TIM1");
+        assert!(adc.iter().any(|s| s.starts_with("LPTIM1")), "C531 ADC trigger from LPTIM1");
+        let dac = dac_trigger_sources(raw, sup);
+        assert!(dac.contains(&"TIM6_TRGO"), "C531 DAC trigger from TIM6");
+    }
+
+    #[test]
     fn h523_trigger_data_is_present_and_generic() {
         // The point of the module: non-G474 families light up with NO new code.
         let raw = crate::mcu::Package::H523R.raw();
-        let dac = dac_trigger_sources(raw);
+        let dac = dac_trigger_sources(raw, &[]);
         assert!(dac.contains(&"TIM1_TRGO"), "H523 DAC trigger from TIM1");
         assert!(dac.iter().any(|s| s.starts_with("LPTIM")), "H523 DAC trigger from LPTIM");
     }

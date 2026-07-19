@@ -44,3 +44,53 @@ pub static C5_COMP_TO_TIM_BREAK: &[(u8, u8, u8)] = &[
     (1, 8, 1), (2, 8, 1), // TIM8 BRK  <- COMP1, COMP2
     (1, 8, 2), (2, 8, 2), // TIM8 BRK2 <- COMP1, COMP2
 ];
+
+/// TIM / LPTIM / EXTI events that can trigger an ADC conversion or the DAC, as
+/// `(trigger-signal, source-event)` — the SAME verbatim shape as the metapac
+/// `RawTrigger` the rich families carry, so `crate::triggers` interprets it
+/// identically. C5 metapac carries ZERO triggers (it is the first CubeMX2 family,
+/// absent from the classic cubedb this data would otherwise come from), so this
+/// is the ONLY source of C5 trigger routing.
+///
+/// Extracted + normalized from the CubeMX2 `D44F_peripherals.json` ADC1 (regular
+/// & injected `external input trigger`) and DAC1 (`input trigger`) interconnect
+/// lists (software-trigger dropped; `EXT_IT[n]`→`EXTIn` and stray-space quirks
+/// cleaned). Verified: every source timer (TIM1/2/6/7/8/12/15, LPTIM1) is present
+/// on C531, so no superset-die intersection is needed here.
+pub static C5_ADC_DAC_TRIGGERS: &[(&str, &str)] = &[
+    ("ADC_EXT_TRG", "EXTI11"),
+    ("ADC_EXT_TRG", "LPTIM1_OC1"),
+    ("ADC_EXT_TRG", "TIM15_TRGO"),
+    ("ADC_EXT_TRG", "TIM1_OC1"),
+    ("ADC_EXT_TRG", "TIM1_OC2"),
+    ("ADC_EXT_TRG", "TIM1_OC3"),
+    ("ADC_EXT_TRG", "TIM1_TRGO"),
+    ("ADC_EXT_TRG", "TIM1_TRGO2"),
+    ("ADC_EXT_TRG", "TIM2_OC2"),
+    ("ADC_EXT_TRG", "TIM2_TRGO"),
+    ("ADC_EXT_TRG", "TIM6_TRGO"),
+    ("ADC_EXT_TRG", "TIM8_TRGO"),
+    ("ADC_EXT_TRG", "TIM8_TRGO2"),
+    ("ADC_JEXT_TRG", "EXTI15"),
+    ("ADC_JEXT_TRG", "LPTIM1_OC1"),
+    ("ADC_JEXT_TRG", "TIM12_TRGO"),
+    ("ADC_JEXT_TRG", "TIM15_TRGO"),
+    ("ADC_JEXT_TRG", "TIM1_OC4"),
+    ("ADC_JEXT_TRG", "TIM1_TRGO"),
+    ("ADC_JEXT_TRG", "TIM1_TRGO2"),
+    ("ADC_JEXT_TRG", "TIM2_OC1"),
+    ("ADC_JEXT_TRG", "TIM2_TRGO"),
+    ("ADC_JEXT_TRG", "TIM7_TRGO"),
+    ("ADC_JEXT_TRG", "TIM8_OC4"),
+    ("ADC_JEXT_TRG", "TIM8_TRGO"),
+    ("ADC_JEXT_TRG", "TIM8_TRGO2"),
+    ("DAC_CHX_TRG", "EXTI9"),
+    ("DAC_CHX_TRG", "LPTIM1_OC1"),
+    ("DAC_CHX_TRG", "TIM12_TRGO"),
+    ("DAC_CHX_TRG", "TIM15_TRGO"),
+    ("DAC_CHX_TRG", "TIM1_TRGO"),
+    ("DAC_CHX_TRG", "TIM2_TRGO"),
+    ("DAC_CHX_TRG", "TIM6_TRGO"),
+    ("DAC_CHX_TRG", "TIM7_TRGO"),
+    ("DAC_CHX_TRG", "TIM8_TRGO"),
+];
