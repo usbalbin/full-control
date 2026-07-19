@@ -277,7 +277,7 @@ pub fn show(
     let results = cache.results(q, demands);
     if active.is_empty() {
         ui.label(format!(
-            "{} matching parts — fully-supported parts are clickable (open in Inventory / Pin-AF).",
+            "{} matching parts — click any to open. ★ = full planner (HRTIM / Comms / Timers); others open the generic planner.",
             results.len()
         ));
     } else {
@@ -359,11 +359,19 @@ pub fn show(
                     // browser (Inventory / Pin-AF). The pinout is package-letter-
                     // keyed (flash-invariant), so a flash variant shows its
                     // package's representative.
-                    if ui
-                        .selectable_label(false, &e.name)
-                        .on_hover_text("Open in Inventory / Pin-AF")
-                        .clicked()
-                    {
+                    let full_planner = crate::mcu::Package::for_chip_name(&e.name).is_some();
+                    let (name_text, hover) = if full_planner {
+                        (
+                            egui::RichText::new(format!("{} ★", e.name)).strong(),
+                            "Open the FULL planner — Power fabric / HRTIM / Comms / Timers + the impact-aware pin picker",
+                        )
+                    } else {
+                        (
+                            egui::RichText::new(&e.name),
+                            "Open the generic planner — Peripherals / Pin map / Analog pairs (this part isn't compiled in for the deep HRTIM planner)",
+                        )
+                    };
+                    if ui.selectable_label(false, name_text).on_hover_text(hover).clicked() {
                         open = Some(e.name.clone());
                     }
                     ui.label(&e.family);

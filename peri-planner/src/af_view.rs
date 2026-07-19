@@ -82,6 +82,15 @@ pub fn show(
             ui.checkbox(&mut filter.locked_only, "Locked only");
         }
     });
+    if can_lock {
+        ui.label(
+            egui::RichText::new(
+                "Lock a pin from its row, or type in Search and press ↵ to lock the top match — chain placements without the mouse.",
+            )
+            .weak()
+            .small(),
+        );
+    }
     ui.separator();
 
     let q = filter.query.to_ascii_lowercase();

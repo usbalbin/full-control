@@ -656,18 +656,54 @@ impl PeriPlannerApp {
     /// once" link). Idempotent: fills up to each demanded count given what the
     /// design already has. Per-family — each model holds what it cleanly can
     /// (see docs/declare-once-seed-mappings.md).
-    fn seed_from_demands(&mut self) {
+    /// How many top-level items the active family design holds — G474
+    /// requirements, C531 legs, or generic peripheral uses. For a before/after
+    /// delta so the Seed action can report what it added.
+    fn design_item_count(&self) -> usize {
+        match self.active.mcu {
+            Mcu::G474 => self.active.design.requirements.len(),
+            Mcu::C531 => self.active.c531_design.legs.len(),
+            Mcu::H523 | Mcu::C5A3 => {
+                self.active.h523_designs.get(&self.active.mcu).map_or(0, |d| d.uses.len())
+            }
+        }
+    }
+
+    fn seed_from_demands(&mut self, ctx: &egui::Context) {
         let demands: Vec<crate::select::DemandInput> =
             self.active.catalog_demands.iter().filter(|d| d.count > 0).cloned().collect();
         let have = self.design_demand_counts();
-        match self.active.mcu {
-            Mcu::G474 => self.mutate(|d| seed_g474_into(d, &demands, &have)),
-            Mcu::C531 => seed_c531_into(&mut self.active.c531_design, &demands, &have),
+        let before = self.design_item_count();
+        // The tab where the seeded items become visible — switch to it so the
+        // result isn't hidden on a tab the user isn't looking at.
+        let declare_tab = match self.active.mcu {
+            Mcu::G474 => {
+                self.mutate(|d| seed_g474_into(d, &demands, &have));
+                ViewMode::Comms
+            }
+            Mcu::C531 => {
+                seed_c531_into(&mut self.active.c531_design, &demands, &have);
+                ViewMode::Converter
+            }
             Mcu::H523 | Mcu::C5A3 => {
                 let raw = self.active.package.descriptor().raw;
                 let d = self.active.h523_designs.entry(self.active.mcu).or_default();
                 seed_h523_into(d, raw, &demands, &have);
+                ViewMode::Peripherals
             }
+        };
+        let added = self.design_item_count().saturating_sub(before);
+        if added > 0 {
+            self.view = declare_tab;
+            // C531 only seeds converter legs — flag that comms/other demands were skipped.
+            let note = if self.active.mcu == Mcu::C531 {
+                " (converter legs only — comms/other demands aren't seeded on C531)"
+            } else {
+                ""
+            };
+            self.flash(ctx, format!("Seeded {added} item(s) from demands{note}"));
+        } else {
+            self.flash(ctx, "Design already satisfies the demands — nothing to add");
         }
     }
 
@@ -1039,10 +1075,11 @@ impl PeriPlannerApp {
                         ui.selectable_value(&mut self.view, ViewMode::Comms, "Comms");
                         ui.selectable_value(&mut self.view, ViewMode::Timers, "Timers");
                         ui.selectable_value(&mut self.view, ViewMode::Waveforms, "Waveforms");
-                        ui.selectable_value(&mut self.view, ViewMode::Package, "Package");
+                        ui.selectable_value(&mut self.view, ViewMode::Package, "Pin map");
                     }
                     if self.active.mcu == Mcu::C531 {
                         ui.selectable_value(&mut self.view, ViewMode::Converter, "Converter");
+                        ui.selectable_value(&mut self.view, ViewMode::Package, "Pin map");
                     }
                     if self.active.mcu == Mcu::H523 || self.active.mcu == Mcu::C5A3 {
                         ui.selectable_value(&mut self.view, ViewMode::Peripherals, "Peripherals");
@@ -1124,7 +1161,7 @@ impl PeriPlannerApp {
                             )
                             .clicked()
                     {
-                        self.seed_from_demands();
+                        self.seed_from_demands(ctx);
                     }
                     if ui
                         .button("⟳ Demands from design")
@@ -1179,15 +1216,22 @@ impl PeriPlannerApp {
     /// converter plan is a separate model.
     /// Apply an Apply/Clear from the front-end planner to the active project's
     /// committed allocations.
-    fn apply_fe_action(&mut self, action: Option<crate::frontend_view::FrontEndAction>) {
+    fn apply_fe_action(&mut self, ctx: &egui::Context, action: Option<crate::frontend_view::FrontEndAction>) {
         match action {
-            Some(crate::frontend_view::FrontEndAction::Apply(v)) => self.active.frontend_applied = v,
-            Some(crate::frontend_view::FrontEndAction::Clear) => self.active.frontend_applied.clear(),
+            Some(crate::frontend_view::FrontEndAction::Apply(v)) => {
+                let n = v.len();
+                self.active.frontend_applied = v;
+                self.flash(ctx, format!("Applied {n} front-end pins — every view now respects them"));
+            }
+            Some(crate::frontend_view::FrontEndAction::Clear) => {
+                self.active.frontend_applied.clear();
+                self.flash(ctx, "Front-end plan cleared — back to live planning");
+            }
             None => {}
         }
     }
 
-    fn apply_converter_action(&mut self, action: Option<ConverterAction>) {
+    fn apply_converter_action(&mut self, ctx: &egui::Context, action: Option<ConverterAction>) {
         let Some(action) = action else { return };
         // Any edit other than Auto-assign clears the transient auto-assign notice.
         if !matches!(action, ConverterAction::AutoAssign) {
@@ -1223,6 +1267,11 @@ impl PeriPlannerApp {
             ConverterAction::AutoAssign => {
                 let pkg = self.active.package;
                 let r = self.active.c531_design.auto_assign(pkg);
+                if r.fully_solved() {
+                    // A clean run gave no feedback before — success looked less
+                    // responsive than failure. Acknowledge it.
+                    self.flash(ctx, "Auto-assign routed every leg — OCP + ADC-sense placed");
+                }
                 self.c531_status = (!r.fully_solved()).then(|| {
                     let mut parts = Vec::new();
                     if !r.ocp_unassignable.is_empty() {
@@ -1423,7 +1472,7 @@ impl eframe::App for PeriPlannerApp {
                 _ => crate::inventory_view::show(ui, desc),
             });
             self.pending_open = open;
-            self.apply_fe_action(fe_action);
+            self.apply_fe_action(ctx, fe_action);
             // Record this frame's pin-lock edits as one undo step (unless a nav
             // switched the active chip mid-frame — nav_epoch guards that).
             if self.nav_epoch == nav_before && self.non_g474_changed(&before) {
@@ -1485,6 +1534,35 @@ impl eframe::App for PeriPlannerApp {
                     ViewMode::Peripherals => {
                         crate::peripherals_view::show(ui, descriptor.raw, h523, &ledger);
                     }
+                    // C531 has no generic pin-lock model, but its legs + any
+                    // front-end Apply DO land on pins — show them read-only on the
+                    // chip so the placement is visible (edit pins in the Converter tab).
+                    ViewMode::Package if mcu == Mcu::C531 => {
+                        ui.label(
+                            egui::RichText::new(format!("{} — pin map (read-only)", descriptor.name)).strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Converter-leg pins appear here once placed — edit them in the Converter tab. Front-end Apply pins are shown too.",
+                            )
+                            .weak()
+                            .small(),
+                        );
+                        ui.separator();
+                        match crate::phys_pinout::best_footprint(package.name(), package.package_label()) {
+                            Some(record) => {
+                                let mut paints = std::collections::HashMap::new();
+                                crate::package_view::overlay_allocations(&mut paints, &ledger);
+                                crate::package_view::overlay_board_headers(&mut paints, descriptor.raw.name);
+                                let _ = crate::package_view::show_record(ui, record, &paints, &[]);
+                            }
+                            None => {
+                                ui.label(
+                                    egui::RichText::new("(no package drawing available for this footprint)").weak(),
+                                );
+                            }
+                        }
+                    }
                     ViewMode::Package => {
                         crate::pin_map_view::show(
                             ui,
@@ -1539,8 +1617,8 @@ impl eframe::App for PeriPlannerApp {
                 }
             });
             self.pending_open = jump;
-            self.apply_converter_action(conv_action);
-            self.apply_fe_action(fe_action);
+            self.apply_converter_action(ctx, conv_action);
+            self.apply_fe_action(ctx, fe_action);
             // Record the frame's edit — UNLESS navigation changed the active
             // project or MCU mid-frame (nav_epoch bumped, history already cleared),
             // which would otherwise push THIS project's pre-snapshot onto the OTHER
@@ -2259,7 +2337,7 @@ impl eframe::App for PeriPlannerApp {
                     } else {
                         ui.label(
                             egui::RichText::new(
-                                "Click an assigned pin to pick up its role. Candidate destinations will be colored by impact.",
+                                "G474 pin map — click a PLACED pin to pick up its role, then a highlighted destination (colored by move impact). Analog / front-end pins are shown too.",
                             ).weak(),
                         );
                     }
@@ -2339,7 +2417,7 @@ impl eframe::App for PeriPlannerApp {
                 ViewMode::Converter | ViewMode::Peripherals => {}
             }
         });
-        self.apply_fe_action(fe_action);
+        self.apply_fe_action(ctx, fe_action);
     }
 }
 
