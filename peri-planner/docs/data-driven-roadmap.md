@@ -10,6 +10,26 @@ user): do Tier 1 + mechanical Tier 2 as one sweep; STOP before the data-gated /
 XL / non-priority Tier 3 — pick those up à la carte only if the H7/F3 sources are
 ever fetched and those families matter.**
 
+## Progress (2026-07-19)
+
+- **T1.4 DONE** (commit `53183c4`) — `src/triggers.rs` interprets the per-peripheral
+  `RawTrigger` data into structured routes; surfaced in the Inventory view; lights
+  up for every extracted family (H523 verified). Dead `ChipFabric.tim_to_*_trigger`
+  fields removed.
+- **T1.2 DONE** (commit `9734aa9`) — `src/cascade.rs` generic Direct/Cascade/Blocked
+  engine; `pin_map_view` now impact-aware for H5/C5/any-STM32 (was free-pin-only).
+  Delivered on the generic `SignalId`+`H523Design` model — **NOT** via the risky
+  T1.1 Signal-bridge deletion.
+- **T1.1 REASSESSED → deprioritised.** With T1.2 built on the generic model, deleting
+  the typed `Signal` enum buys ~nothing functional (it's the G474 picker's natural
+  carrier; the generic families already bypass it). Matches the earlier
+  well-reasoned conclusion. It's now pure ~246-ref cleanup — do only if the enum's
+  removal is wanted for its own sake.
+- **Remaining agreed scope:** non-G4 half of **T1.3** (generic Comms/Timers cards)
+  + mechanical **Tier 2** (T2.1 fast_channels, T2.2 DMA-from-legs, T2.3 FDCAN/I3C
+  demands, T2.6 interrupts→bind_interrupts, T2.7 COMP→TIM-via-fabric). T2.6 needs an
+  extractor re-run; T2.7 is G4-data-gated (RM). None are keystones.
+
 ## The honest ceiling (read this first)
 
 The limit is **data availability, not effort.**
