@@ -144,12 +144,12 @@ pub fn show(
                             }
                             if declared_role {
                                 let cur = design.locked_pin(&u.peripheral, role);
-                                let txt = cur.map(|p| p.name()).unwrap_or_else(|| "— pick pin".into());
+                                let txt = cur.map(|p| p.name()).unwrap_or_else(|| "(auto)".into());
                                 let color = if cur.is_some() { GREEN } else { YELLOW };
                                 egui::ComboBox::from_id_salt(("pin", i, role))
                                     .selected_text(egui::RichText::new(txt).color(color))
                                     .show_ui(ui, |ui| {
-                                        if ui.selectable_label(cur.is_none(), "— (none)").clicked()
+                                        if ui.selectable_label(cur.is_none(), "(auto)").clicked()
                                             && cur.is_some()
                                         {
                                             action = Some(Action::Unlock {
@@ -161,7 +161,7 @@ pub fn show(
                                             let own = design
                                                 .occupant_of(pin)
                                                 .filter(|o| *o != (u.peripheral.as_str(), role))
-                                                .map(|(per, ro)| format!("{per} {ro}"));
+                                                .map(|(per, ro)| format!("{per}.{ro}"));
                                             // Also respect a pin the front-end planner committed.
                                             let taken = own.or_else(|| {
                                                 ledger
@@ -170,7 +170,7 @@ pub fn show(
                                                     .map(|o| o.label())
                                             });
                                             let label = match &taken {
-                                                Some(o) => format!("{} · used by {o}", pin.name()),
+                                                Some(o) => format!("{} — used by {o}", pin.name()),
                                                 None => pin.name(),
                                             };
                                             if ui

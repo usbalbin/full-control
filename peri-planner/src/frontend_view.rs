@@ -149,7 +149,7 @@ pub fn show(
 
     // Pins the REST of the design owns — everything in the shared ledger except the
     // front-end's own frozen channels (it must plan around others, not itself).
-    let allocated: Vec<(PinId, String)> = ledger.reserved_for_frontend();
+    let allocated: Vec<(PinId, String, &'static str)> = ledger.reserved_for_frontend();
     ui.label(
         RichText::new(
             "Picks N single-ended input pins (in differential pairs) to keep the most options open: as many as possible also a COMP trigger or an OPAMP programmable-gain stage, pairs on distinct opamps and read on different ADCs (simultaneous sampling).",
@@ -309,13 +309,13 @@ pub fn show(
 
     // Pins already committed by the rest of the design (comms/timers/fabric/…) —
     // the planner respects them; shown read-only so it's clear WHY they're gone.
-    let allocated_set: BTreeSet<PinId> = allocated.iter().map(|(p, _)| *p).collect();
+    let allocated_set: BTreeSet<PinId> = allocated.iter().map(|(p, _, _)| *p).collect();
     if !allocated.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Used elsewhere (respected):").weak().small());
-            for (p, owner) in allocated {
+            for (p, owner, where_free) in &allocated {
                 ui.label(RichText::new(p.name()).color(DIM).small())
-                    .on_hover_text(format!("allocated to {owner} — free it in that view to use it here"));
+                    .on_hover_text(format!("allocated to {owner} — free it in the {where_free} to use it here"));
             }
         });
     }
@@ -337,11 +337,15 @@ pub fn show(
         ));
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Achieved:").strong().color(OPAMP_COL));
+        ui.label(RichText::new("Achieved:").strong().color(OPAMP_COL))
+            .on_hover_text(format!(
+                "Objective score {} — the weighted sum the Priority presets maximize. Only meaningful when comparing two plans on the SAME chip; the counts to the right are what matter.",
+                p.score
+            ));
         let xadc = p.pairs.iter().filter(|x| x.cross_adc).count();
         let zc = p.zero_cross_pairs();
         ui.label(format!(
-            "{} full-PGA pairs · {} PGA channels · {} triggers · {} zero-cross · {} ADC-diff · {}/{} simultaneous-sample · {} tap pins · score {}",
+            "{} full-PGA pairs · {} PGA channels · {} triggers · {} zero-cross · {} ADC-diff · {}/{} simultaneous-sample · {} tap pins",
             p.full_pga_pairs(),
             p.pga_channels(),
             p.triggers(),
@@ -350,7 +354,6 @@ pub fn show(
             xadc,
             p.pairs.len(),
             p.tap_pins(),
-            p.score,
         ));
     });
     // Apply: publish the plan into the shared design (see FrontEndAction).

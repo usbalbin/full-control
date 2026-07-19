@@ -718,9 +718,8 @@ impl PeriPlannerApp {
                 ui.label(
                     egui::RichText::new(
                         "①\u{2002}Pick an MCU (top bar)\u{2002}→\u{2002}②\u{2002}Declare what you need \
-                         (Peripherals / Power fabric / Comms)\u{2002}→\u{2002}③\u{2002}Place pins on the \
-                         package or let the Front-end planner do it\u{2002}→\u{2002}④\u{2002}Export or Gen \
-                         firmware",
+                         (the planning tabs)\u{2002}→\u{2002}③\u{2002}Place pins on the chip — or let the \
+                         Front-end planner do it\u{2002}→\u{2002}④\u{2002}Export or Gen firmware",
                     )
                     .weak(),
                 );
@@ -910,7 +909,7 @@ impl PeriPlannerApp {
                     if ui.button("Select another…").clicked() {
                         self.view = ViewMode::Catalog;
                     }
-                    if ui.button("✕ Back to G474").clicked() {
+                    if ui.button(format!("✕ Back to {}", self.active.mcu.label())).clicked() {
                         self.active.asset_chip = None;
                         self.clear_undo_for_nav(); // Asset history must not survive the switch.
                         // The asset-only Pin map / Peripherals view would render blank
@@ -956,12 +955,7 @@ impl PeriPlannerApp {
                         .selected_text(self.active.mcu.label())
                         .show_ui(ui, |ui| {
                             for &m in Mcu::ALL {
-                                let label = if m.is_implemented() {
-                                    m.label().to_string()
-                                } else {
-                                    format!("{} (preview)", m.label())
-                                };
-                                if ui.selectable_label(m == self.active.mcu, label).clicked() {
+                                if ui.selectable_label(m == self.active.mcu, m.label()).clicked() {
                                     pending_mcu = Some(m);
                                 }
                             }
@@ -1304,19 +1298,23 @@ impl eframe::App for PeriPlannerApp {
         // frame from the unified `PinPlan`, that every planning view reads to know
         // which pins are already committed and by whom. Replaces the three ad-hoc
         // per-view vecs (`allocated` / `ledger_overlay` / `fe_applied`-as-reservation)
-        // this consolidates. Built only on views that consume it — each runs a full
-        // `to_pin_plan` lower, so the browse/finder tabs skip it. Owned value so the
-        // `&self` borrow ends here, leaving the design models free to mutate below.
-        let ledger: crate::pin_ledger::PinLedger = if matches!(
-            self.view,
-            ViewMode::FrontEnd
-                | ViewMode::Package
-                | ViewMode::Comms
-                | ViewMode::Timers
-                | ViewMode::Converter
-                | ViewMode::Peripherals
-                | ViewMode::AfTable
-        ) {
+        // this consolidates. Built on the views that consume it — each runs a full
+        // `to_pin_plan` lower, so the browse/finder tabs skip it — PLUS always for a
+        // native G474, whose "resources" side-panel pin combo renders on EVERY view
+        // and must never offer a front-end-frozen pin (else a silent double-book).
+        // Owned value so the `&self` borrow ends here, leaving the models free below.
+        let g474_native = self.asset_part.is_none() && self.active.mcu == Mcu::G474;
+        let ledger: crate::pin_ledger::PinLedger = if g474_native
+            || matches!(
+                self.view,
+                ViewMode::FrontEnd
+                    | ViewMode::Package
+                    | ViewMode::Comms
+                    | ViewMode::Timers
+                    | ViewMode::Converter
+                    | ViewMode::Peripherals
+                    | ViewMode::AfTable
+            ) {
             // Each committed pin → the exact (peripheral, role) the front-end placed
             // there, so the ledger tags FrontEnd by the (pin, signal) PAIR — not by
             // signal alone (a typed design can hold the same OPAMP1.VINP elsewhere).
@@ -1667,13 +1665,13 @@ impl eframe::App for PeriPlannerApp {
                                 let current = self.active.design.pinned(*s);
                                 let label = current
                                     .map(|p| p.name())
-                                    .unwrap_or_else(|| format!("{} options", cands.len()));
+                                    .unwrap_or_else(|| "(auto)".to_string());
                                 egui::ComboBox::from_id_salt(("pin", idx))
                                     .width(120.0)
                                     .selected_text(label)
                                     .show_ui(ui, |ui| {
                                         if ui
-                                            .selectable_label(current.is_none(), "(any)")
+                                            .selectable_label(current.is_none(), "(auto)")
                                             .clicked()
                                         {
                                             pending_clear_pin = Some(*s);
@@ -1689,9 +1687,15 @@ impl eframe::App for PeriPlannerApp {
                                             });
                                             let taken_by_other = fe.is_some()
                                                 || (!cands.contains(p) && Some(*p) != current);
+                                            // Name the occupant like the Comms/Timers pickers do:
+                                            // the front-end owner (ledger), else this design's own
+                                            // lock (occupant_of), else a bare "(taken)".
                                             let label = match fe {
                                                 Some(o) => format!("{} — used by {}", p.name(), o.label()),
-                                                None if taken_by_other => format!("{} (taken)", p.name()),
+                                                None if taken_by_other => match self.active.design.occupant_of(*p) {
+                                                    Some(o) => format!("{} — used by {}.{}", p.name(), o.peripheral, o.role),
+                                                    None => format!("{} (taken)", p.name()),
+                                                },
                                                 None => p.name(),
                                             };
                                             if ui

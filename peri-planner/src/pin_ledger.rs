@@ -178,13 +178,14 @@ impl PinLedger {
 
     /// The pins owned by any surface OTHER than the front-end planner — what the
     /// front-end must plan around (it must not treat its own frozen channels as
-    /// reservations while re-solving). Returned as `(pin, owner-label)` for the
-    /// planner's "used elsewhere" display.
-    pub fn reserved_for_frontend(&self) -> Vec<(PinId, String)> {
+    /// reservations while re-solving). Returned as `(pin, owner-label, where-to-
+    /// free)` so the planner's "used elsewhere" row can name the exact tab, just
+    /// like the package-drawing overlay does.
+    pub fn reserved_for_frontend(&self) -> Vec<(PinId, String, &'static str)> {
         self.owners
             .iter()
             .filter(|(_, o)| o.source != Source::FrontEnd)
-            .map(|(p, o)| (*p, o.label()))
+            .map(|(p, o)| (*p, o.label(), o.source.where_to_free()))
             .collect()
     }
 }
@@ -263,8 +264,8 @@ mod tests {
         let led = PinLedger::from_plan(&plan, &fe);
         let reserved = led.reserved_for_frontend();
         // The front-end must see the comms pin but NOT its own opamp pin.
-        assert!(reserved.iter().any(|(p, _)| *p == pa9));
-        assert!(!reserved.iter().any(|(p, _)| *p == pa1));
+        assert!(reserved.iter().any(|(p, _, _)| *p == pa9));
+        assert!(!reserved.iter().any(|(p, _, _)| *p == pa1));
     }
 
     #[test]
@@ -284,7 +285,7 @@ mod tests {
         // PA7 must NOT be mis-tagged FrontEnd just because it shares the signal.
         assert_eq!(led.owner_of(pa7).unwrap().source, Source::Analog);
         // …so the front-end still plans AROUND the typed design's PA7.
-        assert!(led.reserved_for_frontend().iter().any(|(p, _)| *p == pa7));
+        assert!(led.reserved_for_frontend().iter().any(|(p, _, _)| *p == pa7));
     }
 
     #[test]

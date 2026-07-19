@@ -203,10 +203,10 @@ fn render_card(
             ui.label("COMP");
             egui::ComboBox::from_id_salt(("c531-comp", idx))
                 .width(90.0)
-                .selected_text(format!("{:?}", ocp.comp))
+                .selected_text(format!("{}", ocp.comp))
                 .show_ui(ui, |ui| {
                     for &c in &reachable_comps {
-                        if ui.selectable_label(c == ocp.comp, format!("{:?}", c)).clicked() {
+                        if ui.selectable_label(c == ocp.comp, format!("{c}")).clicked() {
                             ocp.comp = c;
                         }
                     }
@@ -243,7 +243,7 @@ fn render_card(
             egui::ComboBox::from_id_salt(("c531-dac", idx))
                 .width(110.0)
                 .selected_text(match ocp.threshold_dac {
-                    Some(d) => format!("{:?}", d),
+                    Some(d) => format!("{d}"),
                     None => "(none)".to_string(),
                 })
                 .show_ui(ui, |ui| {
@@ -251,7 +251,7 @@ fn render_card(
                         ocp.threshold_dac = None;
                     }
                     for &d in &dac_sources {
-                        if ui.selectable_label(ocp.threshold_dac == Some(d), format!("{:?}", d)).clicked() {
+                        if ui.selectable_label(ocp.threshold_dac == Some(d), format!("{d}")).clicked() {
                             ocp.threshold_dac = Some(d);
                         }
                     }
@@ -306,12 +306,12 @@ fn render_card(
                 return;
             }
             let locked = design.locked_pin(sig);
-            let sel_text = locked.map(|p| p.name()).unwrap_or_else(|| "auto".to_string());
+            let sel_text = locked.map(|p| p.name()).unwrap_or_else(|| "(auto)".to_string());
             egui::ComboBox::from_id_salt(("c531-pin", idx, sig.name()))
                 .width(110.0)
                 .selected_text(sel_text)
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(locked.is_none(), "auto").clicked() {
+                    if ui.selectable_label(locked.is_none(), "(auto)").clicked() {
                         action = Some(ConverterAction::ClearPin(sig));
                     }
                     let me = crate::pinout::signal_to_owned(sig);
@@ -330,7 +330,7 @@ fn render_card(
                                 .map(|o| o.label())
                         });
                         let label = match &taken_by {
-                            Some(o) => format!("{} (used by {o})", p.name()),
+                            Some(o) => format!("{} — used by {o}", p.name()),
                             None => p.name(),
                         };
                         // A pad owned by another signal is shown DISABLED (like the

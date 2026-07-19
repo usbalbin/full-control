@@ -45,6 +45,16 @@ pub fn show(
             }
     }
 
+    if groups.iter().all(|(_, list)| list.is_empty()) {
+        ui.label(
+            egui::RichText::new(
+                "No comms peripherals yet. Add one from the top palette (SPI / I2C / USART / UART / FDCAN / USB / UCPD).",
+            )
+            .weak(),
+        );
+        return action;
+    }
+
     egui::ScrollArea::vertical().show(ui, |ui| {
         for (kind, indices) in &groups {
             if indices.is_empty() { continue; }
@@ -267,12 +277,12 @@ fn render_pin_row(
         }
         let cands = design.pin_candidates(signal, variant);
         let current = design.pinned(signal);
-        let label = current.map(|p| p.name()).unwrap_or_else(|| format!("{} opts", cands.len()));
+        let label = current.map(|p| p.name()).unwrap_or_else(|| "(auto)".to_string());
         egui::ComboBox::from_id_salt(("comms-pin", signal))
             .width(110.0)
             .selected_text(label)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(current.is_none(), "(any)").clicked() {
+                if ui.selectable_label(current.is_none(), "(auto)").clicked() {
                     action = Some(CommsAction::ClearPin(signal));
                 }
                 for p in &all_cands {

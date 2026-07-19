@@ -76,6 +76,22 @@ impl DacId {
     }
 }
 
+impl std::fmt::Display for DacId {
+    /// Canonical datasheet name (`DAC3CH1`) — matches the front-end/inventory,
+    /// unlike the `Debug` `Dac3Ch1`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DacId::Dac1Ch1 => "DAC1CH1",
+            DacId::Dac1Ch2 => "DAC1CH2",
+            DacId::Dac2Ch1 => "DAC2CH1",
+            DacId::Dac3Ch1 => "DAC3CH1",
+            DacId::Dac3Ch2 => "DAC3CH2",
+            DacId::Dac4Ch1 => "DAC4CH1",
+            DacId::Dac4Ch2 => "DAC4CH2",
+        })
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum CompId {
     Comp1,
@@ -85,6 +101,22 @@ pub enum CompId {
     Comp5,
     Comp6,
     Comp7,
+}
+
+impl CompId {
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Comp1 => 1, Self::Comp2 => 2, Self::Comp3 => 3, Self::Comp4 => 4,
+            Self::Comp5 => 5, Self::Comp6 => 6, Self::Comp7 => 7,
+        }
+    }
+}
+
+impl std::fmt::Display for CompId {
+    /// Canonical `COMP1` (matches the front-end/inventory), not `Debug`'s `Comp1`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "COMP{}", self.number())
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]

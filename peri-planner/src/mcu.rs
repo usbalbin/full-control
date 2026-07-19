@@ -51,14 +51,6 @@ impl Mcu {
         }
     }
 
-    /// True when planning views (fabric, HRTIM, package-view) are wired
-    /// up. H523/C5A3/C531 currently expose Inventory + Pin/AF only.
-    pub fn is_implemented(self) -> bool {
-        match self {
-            Self::G474 => true,
-            Self::H523 | Self::C5A3 | Self::C531 => false,
-        }
-    }
 }
 
 /// One compiled part — the per-part **registry** row. Add a part by adding its

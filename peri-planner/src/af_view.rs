@@ -166,7 +166,7 @@ pub fn show(
                 if let Some((sig_locked, pin_taken_by)) = row_state {
                     let is_this_lock = sig_locked == Some(r.pin);
                     if is_this_lock {
-                        if ui.small_button("✓ unlock").clicked() {
+                        if ui.small_button("unlock").on_hover_text("release this pin").clicked() {
                             pending = Some(LockAction::Unlock {
                                 peripheral: r.signal.peripheral.to_string(),
                                 role: r.signal.role.to_string(),
@@ -182,8 +182,8 @@ pub fn show(
                         let label = match (other_signal_pin, pin_taken_by, fe) {
                             (Some(p), _, _) if p != r.pin => format!("(at {})", p.name()),
                             (_, Some((per, role)), _) =>
-                                format!("(used by {} {})", per, role),
-                            (_, _, Some(o)) => format!("(used by {})", o.label()),
+                                format!("used by {}.{}", per, role),
+                            (_, _, Some(o)) => format!("used by {}", o.label()),
                             _ => "lock".to_string(),
                         };
                         let enabled = (pin_taken_by.is_none()

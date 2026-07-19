@@ -167,7 +167,7 @@ fn render_card(
         egui::ComboBox::from_id_salt(("tim-cap", req_idx))
             .width(90.0)
             .selected_text(match capture_comp {
-                Some(c) => format!("{:?}", c),
+                Some(c) => format!("{c}"),
                 None => "(none)".to_string(),
             })
             .show_ui(ui, |ui| {
@@ -176,7 +176,7 @@ fn render_card(
                 }
                 for cc in [CompId::Comp1, CompId::Comp2, CompId::Comp3, CompId::Comp4,
                            CompId::Comp5, CompId::Comp6, CompId::Comp7] {
-                    if ui.selectable_label(capture_comp == Some(cc), format!("{:?}", cc)).clicked() {
+                    if ui.selectable_label(capture_comp == Some(cc), format!("{cc}")).clicked() {
                         new_cap = Some(cc);
                     }
                 }
@@ -187,7 +187,7 @@ fn render_card(
         egui::ComboBox::from_id_salt(("tim-bkincomp", req_idx))
             .width(90.0)
             .selected_text(match bkin_comp {
-                Some(c) => format!("{:?}", c),
+                Some(c) => format!("{c}"),
                 None => "(none)".to_string(),
             })
             .show_ui(ui, |ui| {
@@ -196,7 +196,7 @@ fn render_card(
                 }
                 for cc in [CompId::Comp1, CompId::Comp2, CompId::Comp3, CompId::Comp4,
                            CompId::Comp5, CompId::Comp6, CompId::Comp7] {
-                    if ui.selectable_label(bkin_comp == Some(cc), format!("{:?}", cc)).clicked() {
+                    if ui.selectable_label(bkin_comp == Some(cc), format!("{cc}")).clicked() {
                         new_bkin_comp = Some(cc);
                     }
                 }
@@ -274,12 +274,12 @@ fn render_pin_row(
         }
         let cands = design.pin_candidates(signal, variant);
         let current = design.pinned(signal);
-        let label = current.map(|p| p.name()).unwrap_or_else(|| format!("{} opts", cands.len()));
+        let label = current.map(|p| p.name()).unwrap_or_else(|| "(auto)".to_string());
         egui::ComboBox::from_id_salt(("tim-pin", signal))
             .width(110.0)
             .selected_text(label)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(current.is_none(), "(any)").clicked() {
+                if ui.selectable_label(current.is_none(), "(auto)").clicked() {
                     action = Some(TimersAction::ClearPin(signal));
                 }
                 for p in &all_cands {
