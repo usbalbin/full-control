@@ -382,6 +382,10 @@ fn describe_route(e: &RouteEdge) -> String {
             let brk = if *break_input == 2 { "BRK2" } else { "BRK" };
             format!("{from} → {to} break {brk} (over-current fold)")
         }
+        EdgeKind::CompToTimOcrefClear => {
+            format!("{from} → {to} OCREF-clear (cycle-by-cycle current limit)")
+        }
+        EdgeKind::OpampToComp => format!("{from} → {to} input (amplified current-sense)"),
         EdgeKind::HrtimPhaseShiftPeer => format!("{from} ↔ {to} (phase-shift coupled)"),
         EdgeKind::EventToAdcTrigger { trig_slot, sequencer_kind } => {
             format!("{from} → {to} ADC trigger (slot {trig_slot}, {sequencer_kind})")
@@ -544,7 +548,12 @@ mod tests {
         let mut d = C531Design::new();
         d.add_leg(ConverterLeg {
             tim: TimId::Tim1, channels_mask: 0b0001, complementary: true, dead_time: true, bkin: false,
-            ocp: Some(Ocp { comp: CompId::Comp1, break_input: 1, threshold_dac: Some(DacId::Dac1Ch1) }),
+            ocp: Some(Ocp {
+                comp: CompId::Comp1,
+                fold: crate::c531_design::OcpFold::Break(1),
+                threshold_dac: Some(DacId::Dac1Ch1),
+                sense: crate::c531_design::OcpSense::Direct,
+            }),
             adc_sense: Some((AdcInstance::Adc1, 1)),
         });
         let mut plan = d.to_pin_plan(Package::C531R, Target { package: "C531R".into(), family: "C5".into() });
@@ -583,7 +592,12 @@ mod tests {
         let mut d = C531Design::new();
         d.add_leg(ConverterLeg {
             tim: TimId::Tim1, channels_mask: 0b0001, complementary: true, dead_time: true, bkin: false,
-            ocp: Some(Ocp { comp: CompId::Comp1, break_input: 1, threshold_dac: Some(DacId::Dac1Ch1) }),
+            ocp: Some(Ocp {
+                comp: CompId::Comp1,
+                fold: crate::c531_design::OcpFold::Break(1),
+                threshold_dac: Some(DacId::Dac1Ch1),
+                sense: crate::c531_design::OcpSense::Direct,
+            }),
             adc_sense: Some((AdcInstance::Adc1, 1)),
         });
         let plan = d.to_pin_plan(Package::C531R, Target { package: "C531R".into(), family: "C5".into() });

@@ -301,6 +301,15 @@ pub struct ChipFabric {
     /// routed to an advanced-timer break input — the hardware over-current
     /// path for a timer-PWM converter.
     pub comp_to_tim_break: &'static [(u8, u8, u8)],
+    /// (comp_instance, tim_instance): a comparator output routed to an
+    /// advanced-timer OCREF-clear input — the CYCLE-BY-CYCLE current-limit path
+    /// (clears the PWM reference for the rest of the period, auto-recovers next
+    /// cycle), distinct from the latched `comp_to_tim_break`.
+    pub comp_to_tim_ocref_clear: &'static [(u8, u8)],
+    /// (opamp_instance, comp_instance): an op-amp (PGA) output routed INTERNALLY
+    /// to a comparator input — amplified current-sense feeding the OCP comparator,
+    /// no pin. Empty on families without OPAMP->COMP internal routing.
+    pub opamp_to_comp: &'static [(u8, u8)],
     /// TIM/LPTIM/EXTI -> ADC/DAC trigger routing, `(trigger-signal, source-event)`
     /// in the verbatim metapac `RawTrigger` shape. Populated ONLY for families
     /// whose metapac drops interconnect triggers (C5 — extracted from CubeMX2);
@@ -329,6 +338,27 @@ impl ChipFabric {
             .iter()
             .filter(|&&(_, _, c)| c == comp)
             .map(|&(dac, ch, _)| (dac, ch))
+            .collect()
+    }
+
+    /// Comparator instances whose output can OCREF-clear `tim` (the cycle-by-cycle
+    /// current-limit path). Table order preserved; empty if the timer has none.
+    pub fn comps_for_tim_ocref_clear(&self, tim: u8) -> Vec<u8> {
+        self.comp_to_tim_ocref_clear
+            .iter()
+            .filter(|&&(_, t)| t == tim)
+            .map(|&(comp, _)| comp)
+            .collect()
+    }
+
+    /// OPAMP instances whose (PGA) output is internally routed to comparator
+    /// `comp`'s input — the amplified current-sense sources for that comparator.
+    /// Empty if no op-amp feeds it.
+    pub fn opamps_for_comp(&self, comp: u8) -> Vec<u8> {
+        self.opamp_to_comp
+            .iter()
+            .filter(|&&(_, c)| c == comp)
+            .map(|&(op, _)| op)
             .collect()
     }
 }
@@ -403,6 +433,8 @@ const G4_FABRIC: ChipFabric = ChipFabric {
     crossbar_to_adc_trigger: crate::fabric_data::G4_CROSSBAR_TO_ADC_TRIGGER,
     // G4 uses the HRTIM fabric above, not the timer-based edges.
     comp_to_tim_break: &[],
+    comp_to_tim_ocref_clear: &[],
+    opamp_to_comp: &[],
     // G4 metapac carries triggers natively → `crate::triggers` reads them direct.
     adc_dac_triggers: &[],
 };
@@ -417,6 +449,8 @@ const C5_FABRIC: ChipFabric = ChipFabric {
     comp_to_flt: &[],
     crossbar_to_adc_trigger: &[],
     comp_to_tim_break: crate::fabric_data_c5::C5_COMP_TO_TIM_BREAK,
+    comp_to_tim_ocref_clear: crate::fabric_data_c5::C5_COMP_TO_TIM_OCREF_CLEAR,
+    opamp_to_comp: crate::fabric_data_c5::C5_OPAMP_TO_COMP,
     // C5 metapac carries 0 triggers → supply them from CubeMX2 (D44F).
     adc_dac_triggers: crate::fabric_data_c5::C5_ADC_DAC_TRIGGERS,
 };

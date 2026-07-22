@@ -17,7 +17,7 @@
 //! validated against the chip fabric — they claim no pins; only the timer
 //! channel/break/ETR signals resolve to GPIO.
 
-use crate::g474::{AdcInstance, CompId, DacId, TimCh, TimId};
+use crate::g474::{AdcInstance, CompId, DacId, OpampId, TimCh, TimId};
 use crate::mcu::Package;
 use crate::mcu_pinout::{OwnedSignal, PinId};
 use crate::pinout::{pins_for_pkg, signal_to_owned, Pin, Signal};
@@ -25,16 +25,44 @@ use crate::pinout::{pins_for_pkg, signal_to_owned, Pin, Signal};
 /// Which timer break input a comparator trips: 1 = BRK, 2 = BRK2.
 pub type BreakInput = u8;
 
-/// A hardware over-current path: a comparator output routed to a timer break
-/// input, optionally with a DAC setting the comparator's threshold. Whether the
-/// routing is physically possible is validated against the chip fabric
-/// (`ChipFabric::comps_for_tim_break` / `dac_threshold_sources_for_comp`).
+/// How a comparator over-current trip folds the PWM.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum OcpFold {
+    /// Latched break — folds ALL of the timer's outputs until re-armed (a hard
+    /// fault). The `BreakInput` is 1 = BRK or 2 = BRK2.
+    Break(BreakInput),
+    /// Cycle-by-cycle OCREF-clear — clears the output reference for the rest of
+    /// the current PWM period and auto-recovers next cycle (peak-current-mode
+    /// limiting). No re-arm, no dedicated break input.
+    OcrefClear,
+}
+
+/// Where the OCP comparator senses current from.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum OcpSense {
+    /// The comparator input is a direct external pin (a shunt / divider node).
+    #[default]
+    Direct,
+    /// The comparator input is an op-amp (configured as a PGA) output — a small
+    /// shunt voltage amplified and routed INTERNALLY to the comparator (no pin).
+    ViaOpamp(OpampId),
+}
+
+/// A hardware over-current path: a comparator output folded into a timer,
+/// optionally with a DAC setting the comparator's threshold and an OPAMP
+/// amplifying its sense input. Every route (COMP->fold, DAC->COMP, OPAMP->COMP)
+/// is validated against the chip fabric.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ocp {
     pub comp: CompId,
-    pub break_input: BreakInput,
-    /// DAC channel driving the comparator's inverting-input threshold.
+    /// How a trip folds the PWM — latched break, or cycle-by-cycle OCREF-clear.
+    pub fold: OcpFold,
+    /// DAC channel driving the comparator's threshold (the OCP setpoint).
     pub threshold_dac: Option<DacId>,
+    /// Where the comparator senses current from — a direct pin, or an amplified
+    /// (OPAMP-PGA) shunt signal routed internally.
+    #[serde(default)]
+    pub sense: OcpSense,
 }
 
 /// One converter leg built on an advanced-control timer.
@@ -149,12 +177,15 @@ pub fn dac_from_inst_ch(inst: u8, ch: u8) -> Option<DacId> {
 /// engine in the view layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Problem {
-    /// The chosen comparator cannot drive that timer's break input on this chip
-    /// (wrong comparator, a non-advanced timer, or a non-existent break input).
-    OcpUnroutable { leg: usize, comp: CompId, tim: TimId, break_input: BreakInput },
+    /// The chosen comparator cannot fold that timer on this chip (wrong
+    /// comparator, a non-advanced timer, or a fold input the pair lacks).
+    OcpUnroutable { leg: usize, comp: CompId, tim: TimId, fold: OcpFold },
     /// The chosen DAC channel cannot set that comparator's inverting-input
     /// threshold on this chip.
     ThresholdUnroutable { leg: usize, dac: DacId, comp: CompId },
+    /// The chosen OPAMP's output is not internally routed to that comparator's
+    /// input on this chip (so it can't be the amplified current-sense source).
+    SenseAmpUnroutable { leg: usize, opamp: OpampId, comp: CompId },
     /// Two legs claim the same timer instance.
     TimerConflict { legs: (usize, usize), tim: TimId },
     /// Two legs route their OCP through the same comparator.
@@ -265,12 +296,14 @@ impl C531Design {
             let Some(ocp) = &leg.ocp else { continue };
             let Some(fab) = fabric else { continue };
 
-            if !fab
-                .comps_for_tim_break(leg.tim.number(), ocp.break_input)
-                .contains(&comp_num(ocp.comp))
-            {
+            // The comparator must reach the timer via the chosen fold path.
+            let reaches = match ocp.fold {
+                OcpFold::Break(brk) => fab.comps_for_tim_break(leg.tim.number(), brk),
+                OcpFold::OcrefClear => fab.comps_for_tim_ocref_clear(leg.tim.number()),
+            };
+            if !reaches.contains(&comp_num(ocp.comp)) {
                 problems.push(Problem::OcpUnroutable {
-                    leg: i, comp: ocp.comp, tim: leg.tim, break_input: ocp.break_input,
+                    leg: i, comp: ocp.comp, tim: leg.tim, fold: ocp.fold,
                 });
             }
 
@@ -281,6 +314,13 @@ impl C531Design {
                 {
                     problems.push(Problem::ThresholdUnroutable { leg: i, dac, comp: ocp.comp });
                 }
+
+            // An amplified sense: the OPAMP's output must feed the comparator.
+            if let OcpSense::ViaOpamp(op) = ocp.sense
+                && !fab.opamps_for_comp(comp_num(ocp.comp)).contains(&op.number())
+            {
+                problems.push(Problem::SenseAmpUnroutable { leg: i, opamp: op, comp: ocp.comp });
+            }
         }
 
         // Cross-leg: each exclusive resource may be claimed by only one leg.
@@ -340,8 +380,8 @@ impl C531Design {
             .iter()
             .map(|&i| {
                 let leg = &self.legs[i];
-                let want_dac = leg.ocp.as_ref().and_then(|o| o.threshold_dac).is_some();
-                ocp_candidates(fab, leg.tim.number(), want_dac)
+                let ocp = leg.ocp.as_ref().unwrap(); // ocp_legs is filtered to is_some
+                ocp_candidates(fab, leg.tim.number(), ocp.fold, ocp.threshold_dac.is_some(), ocp.sense)
             })
             .collect();
         let assignment = max_ocp_assignment(&cands);
@@ -350,7 +390,12 @@ impl C531Design {
                 Some(c) => {
                     let ocp = self.legs[leg_i].ocp.as_mut().unwrap();
                     ocp.comp = comp_from_num(c.comp).unwrap();
-                    ocp.break_input = c.brk;
+                    // Keep the user's fold KIND; only fill the break input when it's
+                    // a Break fold (OCREF-clear carries no break input). `sense` is
+                    // preserved — candidates were already filtered to comps it allows.
+                    if matches!(ocp.fold, OcpFold::Break(_)) {
+                        ocp.fold = OcpFold::Break(c.brk);
+                    }
                     ocp.threshold_dac = c.dac.and_then(|(di, dc)| dac_from_inst_ch(di, dc));
                 }
                 None => {
@@ -505,8 +550,9 @@ impl C531Design {
                 }
             }
 
-            // OCP: internal silicon route, no pins. COMP -> timer break input,
-            // plus DAC -> COMP when a threshold DAC is set.
+            // OCP: internal silicon routes, no pins. COMP folds the timer (break
+            // OR cycle-by-cycle OCREF-clear); a DAC may set the threshold; and an
+            // OPAMP (PGA) may supply the amplified current-sense into the comparator.
             if let Some(ocp) = &leg.ocp {
                 let comp = FabricNode {
                     class: "COMP".into(), instance: comp_num(ocp.comp), channel: None, event: None,
@@ -514,17 +560,26 @@ impl C531Design {
                 let tim = FabricNode {
                     class: "TIM".into(), instance: leg.tim.number(), channel: None, event: None,
                 };
-                plan.routes.push(RouteEdge {
-                    from: comp.clone(), to: tim,
-                    kind: EdgeKind::CompToTimBreak { break_input: ocp.break_input }, group,
-                });
+                let fold_kind = match ocp.fold {
+                    OcpFold::Break(brk) => EdgeKind::CompToTimBreak { break_input: brk },
+                    OcpFold::OcrefClear => EdgeKind::CompToTimOcrefClear,
+                };
+                plan.routes.push(RouteEdge { from: comp.clone(), to: tim, kind: fold_kind, group });
                 if let Some(dac) = ocp.threshold_dac {
                     let (di, dc) = dac_inst_ch(dac);
                     plan.routes.push(RouteEdge {
                         from: FabricNode {
                             class: "DAC".into(), instance: di, channel: Some(dc), event: None,
                         },
-                        to: comp, kind: EdgeKind::DacToComp, group,
+                        to: comp.clone(), kind: EdgeKind::DacToComp, group,
+                    });
+                }
+                if let OcpSense::ViaOpamp(op) = ocp.sense {
+                    plan.routes.push(RouteEdge {
+                        from: FabricNode {
+                            class: "OPAMP".into(), instance: op.number(), channel: None, event: None,
+                        },
+                        to: comp, kind: EdgeKind::OpampToComp, group,
                     });
                 }
             }
@@ -547,7 +602,16 @@ impl C531Design {
                 let _ = write!(s, " dead-time");
             }
             if let Some(ocp) = &leg.ocp {
-                let _ = write!(s, " OCP({:?}→BRK{})", ocp.comp, ocp.break_input);
+                let fold = match ocp.fold {
+                    OcpFold::Break(brk) => format!("BRK{brk}"),
+                    OcpFold::OcrefClear => "OCREF-clr".to_string(),
+                };
+                let src = match ocp.sense {
+                    OcpSense::Direct => String::new(),
+                    OcpSense::ViaOpamp(op) => format!("←OPAMP{}", op.number()),
+                };
+                let comp = ocp.comp;
+                let _ = write!(s, " OCP({comp}{src}→{fold})");
             }
             if let Some((adc, ch)) = leg.adc_sense {
                 let _ = write!(s, " sense({adc:?}.{ch})");
@@ -580,21 +644,40 @@ struct OcpCand {
     dac: Option<(u8, u8)>,
 }
 
-/// Candidate (comp, break, optional DAC) OCP routes for `tim`; break input 1
-/// listed first (preferred). When `want_dac`, only comps that HAVE a DAC
-/// threshold source qualify, paired with each such source.
-fn ocp_candidates(fab: &crate::mcu::ChipFabric, tim: u8, want_dac: bool) -> Vec<OcpCand> {
+/// Candidate `(comp, brk, optional DAC)` OCP routes for `tim`, respecting the
+/// leg's chosen `fold` (Break enumerates BRK/BRK2 with `brk`∈{1,2}; OcrefClear
+/// has no break input, so `brk` is a `0` sentinel) and `sense` (a `ViaOpamp`
+/// restricts comps to those the op-amp's output feeds). When `want_dac`, only
+/// comps that HAVE a DAC threshold source qualify, paired with each such source.
+fn ocp_candidates(
+    fab: &crate::mcu::ChipFabric,
+    tim: u8,
+    fold: OcpFold,
+    want_dac: bool,
+    sense: OcpSense,
+) -> Vec<OcpCand> {
+    // (comp, brk) pairs the fold can reach — brk = 0 for the break-less OCREF path.
+    let by_fold: Vec<(u8, u8)> = match fold {
+        OcpFold::Break(_) => [1u8, 2]
+            .into_iter()
+            .flat_map(|brk| fab.comps_for_tim_break(tim, brk).into_iter().map(move |c| (c, brk)))
+            .collect(),
+        OcpFold::OcrefClear => fab.comps_for_tim_ocref_clear(tim).into_iter().map(|c| (c, 0u8)).collect(),
+    };
     let mut out = Vec::new();
-    for brk in [1u8, 2] {
-        for comp in fab.comps_for_tim_break(tim, brk) {
-            let dacs = fab.dac_threshold_sources_for_comp(comp);
-            if want_dac {
-                for (di, dc) in dacs {
-                    out.push(OcpCand { comp, brk, dac: Some((di, dc)) });
-                }
-            } else {
-                out.push(OcpCand { comp, brk, dac: None });
+    for (comp, brk) in by_fold {
+        // An amplified sense pins the comparator to one the OPAMP output feeds.
+        if let OcpSense::ViaOpamp(op) = sense
+            && !fab.opamps_for_comp(comp).contains(&op.number())
+        {
+            continue;
+        }
+        if want_dac {
+            for (di, dc) in fab.dac_threshold_sources_for_comp(comp) {
+                out.push(OcpCand { comp, brk, dac: Some((di, dc)) });
             }
+        } else {
+            out.push(OcpCand { comp, brk, dac: None });
         }
     }
     out
@@ -668,7 +751,7 @@ mod tests {
             complementary: false,
             dead_time: false,
             bkin: false,
-            ocp: Some(Ocp { comp, break_input: 1, threshold_dac: dac }),
+            ocp: Some(Ocp { comp, fold: OcpFold::Break(1), threshold_dac: dac, sense: OcpSense::Direct }),
             adc_sense: sense,
         }
     }
@@ -799,8 +882,9 @@ mod tests {
             bkin: false,
             ocp: Some(Ocp {
                 comp: CompId::Comp1,
-                break_input: 1,
+                fold: OcpFold::Break(1),
                 threshold_dac: Some(DacId::Dac1Ch1),
+                sense: OcpSense::Direct,
             }),
             adc_sense: Some((AdcInstance::Adc1, 1)),
         };
@@ -835,7 +919,10 @@ mod tests {
             complementary: true,
             dead_time: true,
             bkin: false,
-            ocp: Some(Ocp { comp: CompId::Comp1, break_input: 1, threshold_dac: Some(DacId::Dac1Ch1) }),
+            ocp: Some(Ocp {
+                comp: CompId::Comp1, fold: OcpFold::Break(1),
+                threshold_dac: Some(DacId::Dac1Ch1), sense: OcpSense::Direct,
+            }),
             adc_sense: Some((AdcInstance::Adc1, 1)),
         });
 
@@ -876,6 +963,57 @@ mod tests {
     }
 
     #[test]
+    fn ocref_clear_and_opamp_sense_validate_and_lower() {
+        use crate::pin_plan::{EdgeKind, Target};
+        // Cycle-by-cycle OCREF-clear fold + amplified current-sense via OPAMP1 into
+        // COMP2 — both are real routes on C531 (from the CubeMX2 fabric).
+        let mut d = C531Design::new();
+        d.add_leg(ConverterLeg {
+            tim: TimId::Tim1, channels_mask: 0b0001, complementary: false, dead_time: false, bkin: false,
+            ocp: Some(Ocp {
+                comp: CompId::Comp2,
+                fold: OcpFold::OcrefClear,
+                threshold_dac: None,
+                sense: OcpSense::ViaOpamp(OpampId::Opamp1),
+            }),
+            adc_sense: None,
+        });
+        let probs = d.validate(Package::C531R);
+        assert!(
+            !probs.iter().any(|p| matches!(
+                p, Problem::OcpUnroutable { .. } | Problem::SenseAmpUnroutable { .. }
+            )),
+            "OCREF-clear on COMP2 + OPAMP1→COMP2 sense are valid on C531: {probs:?}"
+        );
+        // Lowers to the OCREF-clear + OPAMP→COMP routes — and NOT a break route.
+        let plan =
+            d.to_pin_plan(Package::C531R, Target { package: "C531R".into(), family: "C5".into() });
+        assert!(plan.routes.iter().any(|r| matches!(r.kind, EdgeKind::CompToTimOcrefClear)));
+        assert!(plan.routes.iter().any(|r| matches!(r.kind, EdgeKind::OpampToComp)
+            && r.from.class == "OPAMP" && r.from.instance == 1 && r.to.instance == 2));
+        assert!(!plan.routes.iter().any(|r| matches!(r.kind, EdgeKind::CompToTimBreak { .. })));
+
+        // OPAMP1's output is NOT routed to COMP1 → SenseAmpUnroutable.
+        let mut d2 = C531Design::new();
+        d2.add_leg(ConverterLeg {
+            tim: TimId::Tim1, channels_mask: 0b0001, complementary: false, dead_time: false, bkin: false,
+            ocp: Some(Ocp {
+                comp: CompId::Comp1,
+                fold: OcpFold::Break(1),
+                threshold_dac: None,
+                sense: OcpSense::ViaOpamp(OpampId::Opamp1),
+            }),
+            adc_sense: None,
+        });
+        assert!(
+            d2.validate(Package::C531R).iter().any(|p| matches!(
+                p, Problem::SenseAmpUnroutable { opamp: OpampId::Opamp1, comp: CompId::Comp1, .. }
+            )),
+            "OPAMP1 doesn't feed COMP1: {:?}", d2.validate(Package::C531R)
+        );
+    }
+
+    #[test]
     fn pwm_constructor_is_single_channel() {
         let leg = ConverterLeg::pwm(TimId::Tim8);
         assert_eq!(leg.channels_mask, 0b0001);
@@ -905,7 +1043,7 @@ mod tests {
     ) -> ConverterLeg {
         ConverterLeg {
             tim, channels_mask: 0b0001, complementary: true, dead_time: true, bkin: false,
-            ocp: Some(Ocp { comp, break_input: brk, threshold_dac: dac }),
+            ocp: Some(Ocp { comp, fold: OcpFold::Break(brk), threshold_dac: dac, sense: OcpSense::Direct }),
             adc_sense: Some(adc),
         }
     }
@@ -932,7 +1070,7 @@ mod tests {
         assert_eq!(
             bad_comp.validate(Package::C531R),
             vec![Problem::OcpUnroutable {
-                leg: 0, comp: CompId::Comp3, tim: TimId::Tim1, break_input: 1,
+                leg: 0, comp: CompId::Comp3, tim: TimId::Tim1, fold: OcpFold::Break(1),
             }],
         );
 
@@ -942,7 +1080,7 @@ mod tests {
         assert_eq!(
             bad_tim.validate(Package::C531R),
             vec![Problem::OcpUnroutable {
-                leg: 0, comp: CompId::Comp1, tim: TimId::Tim2, break_input: 1,
+                leg: 0, comp: CompId::Comp1, tim: TimId::Tim2, fold: OcpFold::Break(1),
             }],
         );
 

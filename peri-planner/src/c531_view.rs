@@ -16,7 +16,8 @@
 use eframe::egui;
 
 use crate::c531_design::{
-    comp_from_num, comp_num, dac_from_inst_ch, BreakInput, C531Design, ConverterLeg, Ocp, Problem,
+    comp_from_num, comp_num, dac_from_inst_ch, C531Design, ConverterLeg, Ocp, OcpFold, OcpSense,
+    Problem,
 };
 use crate::g474::{AdcInstance, CompId, DacId, TimId};
 use crate::mcu::Package;
@@ -184,19 +185,33 @@ fn render_card(
     ui.checkbox(&mut new.dead_time, "Dead-time");
     ui.checkbox(&mut new.bkin, "External BKIN pin");
 
-    // Hardware over-current trip: COMP -> timer break, optional DAC threshold.
+    // Hardware over-current trip: COMP folds the timer (break OR cycle-by-cycle
+    // OCREF-clear), optional DAC threshold, optional OPAMP-amplified sense.
     let mut ocp_on = new.ocp.is_some();
     ui.separator();
-    ui.checkbox(&mut ocp_on, "Hardware OCP (COMP → break)");
+    ui.checkbox(&mut ocp_on, "Hardware OCP (COMP fold)");
     if ocp_on {
-        // Comparators that can reach *either* break input on this timer.
-        let reachable_comps = comps_reaching_break(fabric, new.tim);
+        // Comparators that can fold this timer by EITHER path (break or OCREF-clear).
+        let mut reachable_comps = comps_reaching_break(fabric, new.tim);
+        if let Some(f) = fabric {
+            for c in f.comps_for_tim_ocref_clear(new.tim.number()) {
+                if let Some(cc) = comp_from_num(c)
+                    && !reachable_comps.contains(&cc)
+                {
+                    reachable_comps.push(cc);
+                }
+            }
+        }
         // Initialise a freshly-enabled OCP from the first routable comparator,
         // so the default is valid on this chip rather than an arbitrary COMP1.
         let mut ocp = new.ocp.clone().unwrap_or_else(|| Ocp {
             comp: reachable_comps.first().copied().unwrap_or(CompId::Comp1),
-            break_input: 1,
+            fold: folds_for(fabric, new.tim, reachable_comps.first().copied().unwrap_or(CompId::Comp1))
+                .first()
+                .copied()
+                .unwrap_or(OcpFold::Break(1)),
             threshold_dac: None,
+            sense: OcpSense::Direct,
         });
 
         ui.horizontal(|ui| {
@@ -215,21 +230,64 @@ fn render_card(
                     }
                 });
 
-            // Break inputs reachable for the chosen comparator (1=BRK, 2=BRK2).
-            let breaks = breaks_for_comp(fabric, new.tim, ocp.comp);
+            // Fold path: latched break (BRK/BRK2) vs cycle-by-cycle OCREF-clear —
+            // only the ones the chosen comparator + timer actually support.
+            let folds = folds_for(fabric, new.tim, ocp.comp);
             ui.label("→");
-            egui::ComboBox::from_id_salt(("c531-brk", idx))
-                .width(70.0)
-                .selected_text(break_label(ocp.break_input))
+            egui::ComboBox::from_id_salt(("c531-fold", idx))
+                .width(120.0)
+                .selected_text(fold_label(ocp.fold))
                 .show_ui(ui, |ui| {
-                    let offer: &[BreakInput] = if breaks.is_empty() { &[1, 2] } else { &breaks };
-                    for &b in offer {
-                        if ui.selectable_label(b == ocp.break_input, break_label(b)).clicked() {
-                            ocp.break_input = b;
+                    let offer: &[OcpFold] = if folds.is_empty() { &[OcpFold::Break(1)] } else { &folds };
+                    for &f in offer {
+                        if ui.selectable_label(f == ocp.fold, fold_label(f)).clicked() {
+                            ocp.fold = f;
                         }
                     }
-                });
+                })
+                .response
+                .on_hover_text(
+                    "BRK = latched hard fault (folds all outputs until re-armed). \
+                     OCREF-clear = cycle-by-cycle peak-current limit (auto-recovers next period).",
+                );
         });
+
+        // Current sense: a direct pin, or amplified through an OPAMP (PGA) whose
+        // output is internally routed to this comparator.
+        let opamps: Vec<crate::g474::OpampId> = fabric
+            .map(|f| f.opamps_for_comp(comp_num(ocp.comp)))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|n| crate::g474::OpampId::ALL.iter().copied().find(|o| o.number() == n))
+            .collect();
+        if !opamps.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label("sense");
+                egui::ComboBox::from_id_salt(("c531-sense", idx))
+                    .width(140.0)
+                    .selected_text(sense_label(ocp.sense))
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(ocp.sense == OcpSense::Direct, "direct pin").clicked() {
+                            ocp.sense = OcpSense::Direct;
+                        }
+                        for &op in &opamps {
+                            let sel = ocp.sense == OcpSense::ViaOpamp(op);
+                            if ui.selectable_label(sel, format!("OPAMP{} (PGA)", op.number())).clicked() {
+                                ocp.sense = OcpSense::ViaOpamp(op);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Amplify a small shunt / current-sense voltage in the OPAMP (as a PGA) \
+                         and compare the amplified signal — the on-chip current-mode front end.",
+                    );
+            });
+        } else if ocp.sense != OcpSense::Direct {
+            // The chosen comp has no OPAMP feed; fall back so we don't strand a
+            // now-invalid ViaOpamp sense.
+            ocp.sense = OcpSense::Direct;
+        }
 
         // DAC threshold for the comparator's inverting input.
         let dac_sources: Vec<DacId> = fabric
@@ -366,32 +424,51 @@ fn comps_reaching_break(fabric: Option<&crate::mcu::ChipFabric>, tim: TimId) -> 
     nums.into_iter().filter_map(comp_from_num).collect()
 }
 
-/// Which break inputs `comp` can reach on `tim` (subset of {1, 2}).
-fn breaks_for_comp(fabric: Option<&crate::mcu::ChipFabric>, tim: TimId, comp: CompId) -> Vec<BreakInput> {
+/// Which fold paths `comp` can use on `tim`: latched break (BRK/BRK2) and/or the
+/// cycle-by-cycle OCREF-clear. Breaks first (BRK preferred), OCREF-clear last.
+fn folds_for(fabric: Option<&crate::mcu::ChipFabric>, tim: TimId, comp: CompId) -> Vec<OcpFold> {
     let Some(fab) = fabric else { return Vec::new() };
-    [1u8, 2u8]
-        .into_iter()
-        .filter(|&b| fab.comps_for_tim_break(tim.number(), b).contains(&comp_num(comp)))
-        .collect()
+    let mut out = Vec::new();
+    for b in [1u8, 2] {
+        if fab.comps_for_tim_break(tim.number(), b).contains(&comp_num(comp)) {
+            out.push(OcpFold::Break(b));
+        }
+    }
+    if fab.comps_for_tim_ocref_clear(tim.number()).contains(&comp_num(comp)) {
+        out.push(OcpFold::OcrefClear);
+    }
+    out
 }
 
-fn break_label(b: BreakInput) -> String {
-    match b {
-        1 => "BRK".to_string(),
-        2 => "BRK2".to_string(),
-        n => format!("BRK{}", n),
+fn fold_label(f: OcpFold) -> String {
+    match f {
+        OcpFold::Break(1) => "BRK (latched)".to_string(),
+        OcpFold::Break(2) => "BRK2 (latched)".to_string(),
+        OcpFold::Break(n) => format!("BRK{n}"),
+        OcpFold::OcrefClear => "OCREF-clr (cycle)".to_string(),
+    }
+}
+
+fn sense_label(s: OcpSense) -> String {
+    match s {
+        OcpSense::Direct => "direct pin".to_string(),
+        OcpSense::ViaOpamp(op) => format!("OPAMP{} (PGA)", op.number()),
     }
 }
 
 fn describe_problem(p: &Problem) -> String {
     match p {
-        Problem::OcpUnroutable { leg, comp, tim, break_input } => format!(
-            "Leg {}: {:?} can't drive TIM{} {} on this chip",
-            leg + 1, comp, tim.number(), break_label(*break_input),
+        Problem::OcpUnroutable { leg, comp, tim, fold } => format!(
+            "Leg {}: {} can't fold TIM{} via {} on this chip",
+            leg + 1, comp, tim.number(), fold_label(*fold),
         ),
         Problem::ThresholdUnroutable { leg, dac, comp } => format!(
-            "Leg {}: {:?} can't set {:?}'s threshold",
+            "Leg {}: {} can't set {}'s threshold",
             leg + 1, dac, comp,
+        ),
+        Problem::SenseAmpUnroutable { leg, opamp, comp } => format!(
+            "Leg {}: OPAMP{}'s output isn't routed to {} on this chip",
+            leg + 1, opamp.number(), comp,
         ),
         Problem::TimerConflict { legs, tim } => format!(
             "Legs {} and {} both claim TIM{}",

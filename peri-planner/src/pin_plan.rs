@@ -211,6 +211,13 @@ pub enum EdgeKind {
     /// Comparator output trips a timer break input (1=BRK, 2=BRK2). Covers both
     /// the G4 `bkin_comp` route and the C5 over-current fold.
     CompToTimBreak { break_input: u8 },
+    /// Comparator output clears a timer's OCREF for the rest of the PWM period —
+    /// the cycle-by-cycle (peak-current-mode) current limit, distinct from the
+    /// latched break fold above.
+    CompToTimOcrefClear,
+    /// An op-amp (PGA) output is routed internally to a comparator input — an
+    /// amplified current-sense signal feeding the OCP comparator, no pin.
+    OpampToComp,
     /// An HRTIM sub-timer is phase-coupled to a peer sub-timer. The phase value
     /// itself is a behavioral hole.
     HrtimPhaseShiftPeer,

@@ -94,3 +94,26 @@ pub static C5_ADC_DAC_TRIGGERS: &[(&str, &str)] = &[
     ("DAC_CHX_TRG", "TIM7_TRGO"),
     ("DAC_CHX_TRG", "TIM8_TRGO"),
 ];
+
+/// Comparator output -> advanced-timer OCREF-clear, as `(comp_instance,
+/// tim_instance)`. This is the CYCLE-BY-CYCLE current-limit path (peak-current
+/// mode): a comparator trip clears the timer's output reference for the rest of
+/// the current PWM period, then auto-recovers next cycle — distinct from the
+/// latched `comp_to_tim_break` hard fault. From the CubeMX2 D44F TIM1/TIM8
+/// `clear signal input trigger <- comp1_out / comp2_out` interconnect edges.
+/// (The GP timers TIM2/TIM15 also expose it, but the converter model only builds
+/// advanced-timer legs, so it is scoped to TIM1/TIM8 like `comp_to_tim_break`.)
+pub static C5_COMP_TO_TIM_OCREF_CLEAR: &[(u8, u8)] = &[
+    (1, 1), (2, 1), // TIM1 OCREF-clear <- COMP1, COMP2
+    (1, 8), (2, 8), // TIM8 OCREF-clear <- COMP1, COMP2
+];
+
+/// OPAMP output -> comparator input, as `(opamp_instance, comp_instance)`: the
+/// op-amp (configured as a PGA) amplifies a small shunt / current-sense voltage
+/// and its output is routed INTERNALLY to a comparator input — no pin — so the
+/// amplified signal can be compared against a DAC-set current limit entirely on
+/// silicon. From the CubeMX2 D44F `analogInterconnections` OPAMP output
+/// `OPAMP1_INT -> COMP2_inst`. C531 has exactly this one internal route.
+pub static C5_OPAMP_TO_COMP: &[(u8, u8)] = &[
+    (1, 2), // OPAMP1 (PGA current-sense) -> COMP2 input
+];
