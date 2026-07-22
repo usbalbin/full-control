@@ -192,6 +192,8 @@ pub enum Problem {
     CompConflict { legs: (usize, usize), comp: CompId },
     /// Two legs use the same DAC channel as a threshold.
     DacConflict { legs: (usize, usize), dac: DacId },
+    /// Two legs amplify their OCP sense through the same physical op-amp.
+    SenseAmpConflict { legs: (usize, usize), opamp: OpampId },
     /// Two legs sense on the same ADC input channel.
     AdcConflict { legs: (usize, usize), adc: AdcInstance, channel: u8 },
     /// A leg senses on an ADC channel with no bonded input pin on this chip.
@@ -338,6 +340,14 @@ impl C531Design {
                         && da == db {
                             problems.push(Problem::DacConflict { legs: (a, b), dac: da });
                         }
+                    // A physical op-amp can amplify only one leg's sense. (On C531
+                    // this is masked by CompConflict — the sole OPAMP1→COMP2 edge
+                    // forces both onto COMP2 — but a fabric with one op-amp feeding
+                    // several comparators would otherwise double-claim it.)
+                    if let (OcpSense::ViaOpamp(oa_op), OcpSense::ViaOpamp(ob_op)) = (oa.sense, ob.sense)
+                        && oa_op == ob_op {
+                            problems.push(Problem::SenseAmpConflict { legs: (a, b), opamp: oa_op });
+                        }
                 }
                 if let (Some(sa), Some(sb)) = (la.adc_sense, lb.adc_sense)
                     && sa == sb {
@@ -394,6 +404,9 @@ impl C531Design {
                     // a Break fold (OCREF-clear carries no break input). `sense` is
                     // preserved — candidates were already filtered to comps it allows.
                     if matches!(ocp.fold, OcpFold::Break(_)) {
+                        // A Break-fold leg only ever got Break candidates, whose
+                        // `brk` is a real 1/2 — never the OCREF-clear `0` sentinel.
+                        debug_assert!(c.brk == 1 || c.brk == 2, "Break candidate carries a real break input");
                         ocp.fold = OcpFold::Break(c.brk);
                     }
                     ocp.threshold_dac = c.dac.and_then(|(di, dc)| dac_from_inst_ch(di, dc));
@@ -1010,6 +1023,30 @@ mod tests {
                 p, Problem::SenseAmpUnroutable { opamp: OpampId::Opamp1, comp: CompId::Comp1, .. }
             )),
             "OPAMP1 doesn't feed COMP1: {:?}", d2.validate(Package::C531R)
+        );
+    }
+
+    #[test]
+    fn two_legs_amplifying_through_one_opamp_conflict() {
+        // A physical op-amp can only amplify one leg's sense. Two legs (distinct
+        // timers, so no TimerConflict) both routing sense through OPAMP1 must be
+        // flagged — even though on C531 they also collide on COMP2.
+        let leg = |tim| ConverterLeg {
+            tim, channels_mask: 0b0001, complementary: false, dead_time: false, bkin: false,
+            ocp: Some(Ocp {
+                comp: CompId::Comp2, fold: OcpFold::Break(1), threshold_dac: None,
+                sense: OcpSense::ViaOpamp(OpampId::Opamp1),
+            }),
+            adc_sense: None,
+        };
+        let mut d = C531Design::new();
+        d.add_leg(leg(TimId::Tim1));
+        d.add_leg(leg(TimId::Tim8));
+        assert!(
+            d.validate(Package::C531R)
+                .iter()
+                .any(|p| matches!(p, Problem::SenseAmpConflict { opamp: OpampId::Opamp1, .. })),
+            "two legs share OPAMP1: {:?}", d.validate(Package::C531R)
         );
     }
 

@@ -260,7 +260,12 @@ fn render_card(
             .into_iter()
             .filter_map(|n| crate::g474::OpampId::ALL.iter().copied().find(|o| o.number() == n))
             .collect();
-        if !opamps.is_empty() {
+        // Show the sense selector when there's an amplified option to pick OR a
+        // stranded `ViaOpamp` to correct (e.g. after the comp changed to one no
+        // op-amp feeds). We do NOT silently rewrite the stored sense — like the
+        // fold / threshold selectors, an invalid choice is left visible and
+        // flagged by validate(); the user resolves it here.
+        if !opamps.is_empty() || ocp.sense != OcpSense::Direct {
             ui.horizontal(|ui| {
                 ui.label("sense");
                 egui::ComboBox::from_id_salt(("c531-sense", idx))
@@ -283,10 +288,6 @@ fn render_card(
                          and compare the amplified signal — the on-chip current-mode front end.",
                     );
             });
-        } else if ocp.sense != OcpSense::Direct {
-            // The chosen comp has no OPAMP feed; fall back so we don't strand a
-            // now-invalid ViaOpamp sense.
-            ocp.sense = OcpSense::Direct;
         }
 
         // DAC threshold for the comparator's inverting input.
@@ -481,6 +482,10 @@ fn describe_problem(p: &Problem) -> String {
         Problem::DacConflict { legs, dac } => format!(
             "Legs {} and {} both use {:?} as threshold",
             legs.0 + 1, legs.1 + 1, dac,
+        ),
+        Problem::SenseAmpConflict { legs, opamp } => format!(
+            "Legs {} and {} both amplify sense through OPAMP{}",
+            legs.0 + 1, legs.1 + 1, opamp.number(),
         ),
         Problem::AdcConflict { legs, adc, channel } => format!(
             "Legs {} and {} both sense ADC{} IN{}",
