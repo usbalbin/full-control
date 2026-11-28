@@ -1375,11 +1375,17 @@ mod tests {
             ("STM32C531RCT6", "LQFP64"),
             ("STM32G474PE", "TFBGA100"), // asset actually has UFBGA121 — name fallback
             ("STM32H523HE", "UFBGA100"), // asset actually has WLCSP39 — name fallback
+            ("STM32G564VE", "LQFP100"),
+            ("STM32G564RE", "LQFP64"),
+            ("STM32G564ME", "LQFP80"),
         ] {
             let rec = phys_pinout::best_footprint(name, label);
             assert!(rec.is_some(), "no footprint for {name}/{label}");
             assert!(!matches!(build_layout(rec.unwrap()), GenLayout::Unsupported(_)), "{name} undrawable");
         }
+        // The plain LQFP100, not the -EP variant (PA3 sits on pin 27 vs 26).
+        let g5 = phys_pinout::best_footprint("STM32G564VE", "LQFP100").unwrap();
+        assert!(g5.pins.iter().any(|p| p.p == "27" && p.s == ["PA3"]));
     }
 }
 
