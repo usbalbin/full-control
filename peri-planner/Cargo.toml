@@ -23,6 +23,13 @@ name = "extract"
 path = "tools/extract.rs"
 required-features = ["extract"]
 
+# JSON extractor for families the pinned metapac lacks (STM32G5): same output
+# as `extract`, from stm32-data chip JSON (+ optional CubeMX2 pinout for AFs).
+[[bin]]
+name = "extract-json"
+path = "tools/extract_json.rs"
+required-features = ["extract-json"]
+
 # Whole-lineup catalog generator: distills stm32-data's per-chip JSON into the
 # embedded `assets/catalog.json` consumed by `src/catalog.rs`. Reads the
 # generated JSON directly (no metapac build), so one run emits all ~1600 parts.
@@ -84,6 +91,7 @@ gen-catalog   = []
 gen-fabric    = []
 gen-descriptors = []
 gen-pinouts   = []
+extract-json  = []
 # One feature per package letter. The flash-size suffix doesn't affect
 # pinout — `<letter>e` (max flash) is what we extract. Letter mapping:
 # G474: C=LQFP48, M=WLCSP81, P=TFBGA100, Q=UFBGA121, R=LQFP64, V=LQFP100
