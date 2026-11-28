@@ -18,7 +18,102 @@ pub fn show(ui: &mut egui::Ui, mcu: &McuDescriptor) {
             render_comms(&mut cols[1], mcu);
             render_fabric(&mut cols[1], mcu);
         });
+        render_comp_routing(ui, mcu);
         render_triggers(ui, mcu);
+    });
+}
+
+/// Per-comparator and per-op-amp analog routing from the chip fabric: input pins,
+/// DAC thresholds, HRTIM EEV/FLT destinations. Hidden when no fabric is modeled.
+fn render_comp_routing(ui: &mut egui::Ui, mcu: &McuDescriptor) {
+    let Some(fab) = mcu.fabric else { return };
+    if mcu.comps.is_empty() {
+        return;
+    }
+    let pins_of = |peri: &str, prefix: &str| -> String {
+        let Some(p) = mcu.raw.peripherals.iter().find(|p| p.name == peri) else {
+            return String::new();
+        };
+        let v: Vec<String> = p
+            .pins
+            .iter()
+            .filter(|x| x.signal.starts_with(prefix))
+            .map(|x| format!("{} ({})", x.pin, x.signal))
+            .collect();
+        v.join(", ")
+    };
+    let join = |v: Vec<String>| {
+        if v.is_empty() {
+            "—".to_string()
+        } else {
+            v.join(", ")
+        }
+    };
+    ui.group(|ui| {
+        ui.label(egui::RichText::new("Comparator routing").strong());
+        egui::Grid::new("comp_routing")
+            .striped(true)
+            .show(ui, |ui| {
+                for h in ["", "IN+ pins", "IN− pins", "IN+ / IN− internal", "→ HRTIM"] {
+                    ui.label(egui::RichText::new(h).weak());
+                }
+                ui.end_row();
+                for c in &mcu.comps {
+                    let n = c.number;
+                    let peri = format!("COMP{n}");
+                    ui.label(&peri);
+                    ui.label(pins_of(&peri, "INP"));
+                    ui.label(pins_of(&peri, "INM"));
+                    let mut internal: Vec<String> = fab
+                        .opamps_for_comp(n)
+                        .iter()
+                        .map(|o| format!("+OPAMP{o}"))
+                        .collect();
+                    internal.extend(fab.dac_threshold_sources_for_comp(n).iter().map(
+                        |&(d, ch)| {
+                            let dac = mcu.dacs.iter().find(|x| x.number == d);
+                            match dac {
+                                Some(x) if x.channels > 1 => format!("−DAC{d}_CH{ch}"),
+                                _ => format!("−DAC{d}"),
+                            }
+                        },
+                    ));
+                    ui.label(join(internal));
+                    let mut out: Vec<String> = fab
+                        .eevs_for_comp(n)
+                        .iter()
+                        .map(|e| format!("EEV{e}"))
+                        .collect();
+                    out.extend(fab.flts_for_comp(n).iter().map(|f| format!("FLT{f}")));
+                    ui.label(join(out));
+                    ui.end_row();
+                }
+            });
+        for o in &mcu.opamps {
+            let n = o.number;
+            let mut dst: Vec<String> = fab
+                .opamp_to_comp
+                .iter()
+                .filter(|&&(op, _)| op == n)
+                .map(|&(_, c)| format!("COMP{c}"))
+                .collect();
+            dst.extend(
+                fab.opamp_to_adc
+                    .iter()
+                    .filter(|&&(op, _, _)| op == n)
+                    .map(|&(_, a, ch)| format!("ADC{a}_IN{ch}")),
+            );
+            if dst.is_empty() {
+                continue;
+            }
+            let dac_in: Vec<String> = fab
+                .dac_to_opamp
+                .iter()
+                .filter(|&&(_, op)| op == n)
+                .map(|&(d, _)| format!(" (IN+ ← DAC{d})"))
+                .collect();
+            ui.label(format!("OPAMP{n}{} → {}", dac_in.concat(), dst.join(", ")));
+        }
     });
 }
 
@@ -188,4 +283,21 @@ fn render_fabric(ui: &mut egui::Ui, mcu: &McuDescriptor) {
             ui.label(format!("  DAC→COMP analog routes: {}", dac_to_comp));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::mcu::Package;
+
+    /// The inventory (incl. comparator routing) renders headless for every part.
+    #[test]
+    fn renders_every_compiled_part() {
+        let ctx = eframe::egui::Context::default();
+        for &pkg in Package::ALL {
+            let _ = ctx.run(Default::default(), |ctx| {
+                eframe::egui::CentralPanel::default()
+                    .show(ctx, |ui| super::show(ui, pkg.descriptor()));
+            });
+        }
+    }
 }
