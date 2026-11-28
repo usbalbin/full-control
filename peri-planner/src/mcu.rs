@@ -22,11 +22,11 @@ use crate::pinout::ChipVariant;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[derive(Default)]
 pub enum Mcu { #[default]
-G474, H523, C5A3, C531 }
+G474, H523, C5A3, C531, G564 }
 
 
 impl Mcu {
-    pub const ALL: &'static [Mcu] = &[Mcu::G474, Mcu::H523, Mcu::C5A3, Mcu::C531];
+    pub const ALL: &'static [Mcu] = &[Mcu::G474, Mcu::H523, Mcu::C5A3, Mcu::C531, Mcu::G564];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -34,6 +34,7 @@ impl Mcu {
             Self::H523 => "STM32H523",
             Self::C5A3 => "STM32C5A3",
             Self::C531 => "STM32C531",
+            Self::G564 => "STM32G564",
         }
     }
 
@@ -48,6 +49,7 @@ impl Mcu {
             Self::H523 => Package::H523R,
             Self::C5A3 => Package::C5A3Z,
             Self::C531 => Package::C531R,
+            Self::G564 => Package::G564V,
         }
     }
 
@@ -129,6 +131,9 @@ impl Package {
     pub const H523Z: Package = Package { info: &PartInfo { raw: &crate::mcu_data::h523z::RAW, package_label: "LQFP144",  mcu: Mcu::H523 } };
     pub const C5A3Z: Package = Package { info: &PartInfo { raw: &crate::mcu_data::c5a3z::RAW, package_label: "LQFP144",  mcu: Mcu::C5A3 } };
     pub const C531R: Package = Package { info: &PartInfo { raw: &crate::mcu_data::c531r::RAW, package_label: "LQFP64",   mcu: Mcu::C531 } };
+    pub const G564R: Package = Package { info: &PartInfo { raw: &crate::mcu_data::g564r::RAW, package_label: "LQFP64",   mcu: Mcu::G564 } };
+    pub const G564M: Package = Package { info: &PartInfo { raw: &crate::mcu_data::g564m::RAW, package_label: "LQFP80",   mcu: Mcu::G564 } };
+    pub const G564V: Package = Package { info: &PartInfo { raw: &crate::mcu_data::g564v::RAW, package_label: "LQFP100",  mcu: Mcu::G564 } };
 
     /// The part registry. THE single place a part is listed.
     pub const ALL: &'static [Package] = &[
@@ -136,6 +141,7 @@ impl Package {
         Self::H523C, Self::H523H, Self::H523R, Self::H523V, Self::H523Z,
         Self::C5A3Z,
         Self::C531R,
+        Self::G564R, Self::G564M, Self::G564V,
     ];
 
     pub fn mcu(self) -> Mcu {
@@ -423,6 +429,9 @@ const G474_HRTIM: HrtimFabric = HrtimFabric {
     sub_timer_count: 6, eev_count: 10, flt_count: 6, adc_trigger_count: 10,
 };
 
+/// DS (STM32G564xx) 12-bit ADC characteristics: fast channels ADCx_IN[0..5].
+const G5_FAST_ADC: &[u8] = &[0, 1, 2, 3, 4, 5];
+
 /// The G474 analog fabric, sourced entirely from the generated + validated
 /// `fabric_data` tables. The DAC->COMP edges (formerly the hand-coded
 /// `G474_EDGES`) are derived from `dac_to_comp` in `build_descriptor`.
@@ -496,6 +505,14 @@ fn build_descriptor(pkg: Package) -> McuDescriptor {
             // no HRTIM.
             d.fabric = Some(&C5_FABRIC);
             d.edges = dac_to_comp_edges(&C5_FABRIC);
+        }
+        Mcu::G564 => {
+            for a in &mut d.adcs { a.fast_channels = G5_FAST_ADC; }
+            // DAC5..10: single-channel, 15 Msps, internal-only (RM0514 Table 247).
+            for dac in &mut d.dacs {
+                dac.channels = 1;
+                dac.fast = dac.number >= 5;
+            }
         }
         Mcu::C5A3 => {
             // Inventory-only for now: its analog fabric is not yet transcribed
@@ -890,5 +907,104 @@ mod c5_support {
         let g4f = g4.fabric.expect("G4 fabric");
         assert!(g4f.comps_for_tim_break(1, 1).is_empty(), "G4 uses HRTIM breaks");
         assert!(!g4f.dac_threshold_sources_for_comp(1).is_empty(), "G4 DAC1->COMP1");
+    }
+}
+
+#[cfg(test)]
+mod g5_support {
+    use super::*;
+    use crate::mcu_pinout::{PinId, SignalId, pins_for};
+
+    fn pins(pkg: Package, peri: &'static str, role: &'static str) -> Vec<String> {
+        pins_for(
+            pkg.raw(),
+            SignalId {
+                peripheral: peri,
+                role,
+            },
+        )
+        .into_iter()
+        .map(PinId::name)
+        .collect()
+    }
+
+    #[test]
+    fn g564v_inventory() {
+        let d = Package::G564V.descriptor();
+        assert_eq!(d.name, "STM32G564VE");
+        assert_eq!(
+            d.adcs.iter().map(|a| a.number).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            d.dacs.iter().map(|x| x.number).collect::<Vec<_>>(),
+            [1, 2, 5, 6, 7, 8, 9, 10]
+        );
+        assert!(
+            d.dacs
+                .iter()
+                .all(|x| x.channels == 1 && x.fast == (x.number >= 5))
+        );
+        assert_eq!(d.comps.len(), 8);
+        assert_eq!(d.opamps.len(), 3);
+        assert_eq!(d.adcs[0].fast_channels, &[0, 1, 2, 3, 4, 5]);
+        assert!(d.comms.fdcan.contains(&1));
+        // TIM26/27 classify as basic via the extractor's RM0514 ch. 43 fixup.
+        assert!(
+            d.timers
+                .iter()
+                .any(|t| t.number == 26 && t.kind == TimerKind::Basic)
+        );
+    }
+
+    /// RM0514 Table 410: CHA1..CHF2. All 12 HRTIM outputs break out on LQFP100.
+    #[test]
+    fn all_twelve_hrtim_outputs_on_lqfp100() {
+        let mut used = Vec::new();
+        for t in ["A", "B", "C", "D", "E", "F"] {
+            for o in ["1", "2"] {
+                let role: &'static str = Box::leak(format!("CH{t}{o}").into_boxed_str());
+                let p = pins(Package::G564V, "HRTIM1", role);
+                assert!(!p.is_empty(), "HRTIM {role} has no LQFP100 pin");
+                used.extend(p);
+            }
+        }
+        used.sort();
+        used.dedup();
+        assert_eq!(used.len(), 12, "the 12 outputs need 12 distinct pins");
+    }
+
+    /// Package filter + CubeMX2 AF fill: EP-only pins are dropped and the AFs
+    /// stm32-data lost on JTAG/OSC pads are restored.
+    #[test]
+    fn lqfp100_pins_and_filled_afs() {
+        assert_eq!(
+            pins(Package::G564V, "HRTIM1", "FLT8"),
+            ["PC15"],
+            "PE11 is LQFP100-EP only"
+        );
+        let raw = Package::G564V.raw();
+        let hr = raw.peripherals.iter().find(|p| p.name == "HRTIM1").unwrap();
+        let flt7 = hr
+            .pins
+            .iter()
+            .find(|p| p.pin == "PA13" && p.signal == "FLT7")
+            .unwrap();
+        assert_eq!(flt7.af, Some(1));
+        assert!(
+            hr.pins.iter().all(|p| p.af.is_some()),
+            "every HRTIM pin is a digital AF"
+        );
+    }
+
+    #[test]
+    fn g564_packages_resolve() {
+        assert_eq!(
+            Package::for_chip_name("STM32G564VETx"),
+            Some(Package::G564V)
+        );
+        assert_eq!(Package::for_chip_name("STM32G564RE"), Some(Package::G564R));
+        assert_eq!(Package::for_chip_name("STM32G564MC"), Some(Package::G564M));
+        assert_eq!(Package::for_chip_name("STM32G564CE"), None);
     }
 }
