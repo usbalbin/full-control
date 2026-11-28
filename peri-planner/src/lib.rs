@@ -15,6 +15,7 @@ pub mod dropin;
 pub mod dropin_view;
 pub mod fabric_data;
 pub mod fabric_data_c5;
+pub mod fabric_data_g5;
 pub mod fabric_view;
 pub mod frontend_plan;
 pub mod frontend_view;
