@@ -25,6 +25,9 @@ ever fetched and those families matter.**
   carrier; the generic families already bypass it). Matches the earlier
   well-reasoned conclusion. It's now pure ~246-ref cleanup — do only if the enum's
   removal is wanted for its own sake.
+- **STM32G564 added** (R/M/V): generic planner + `fabric_data_g5` (RM0514-cited
+  HRTIM/COMP/DAC/OPAMP/trigger tables). It is the 2nd HRTIM fabric with data, so
+  T3.2 now has a payoff; the deep (typed) planner is still G474-only.
 - **Remaining agreed scope:** non-G4 half of **T1.3** (generic Comms/Timers cards)
   + mechanical **Tier 2** (T2.1 fast_channels, T2.2 DMA-from-legs, T2.3 FDCAN/I3C
   demands, T2.6 interrupts→bind_interrupts, T2.7 COMP→TIM-via-fabric). T2.6 needs an
