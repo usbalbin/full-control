@@ -128,6 +128,7 @@ impl Project {
             Mcu::G474 => "G4",
             Mcu::H523 => "H5",
             Mcu::C5A3 | Mcu::C531 => "C5",
+            Mcu::G564 => "G5",
         }
     }
 
@@ -158,7 +159,7 @@ impl Project {
         };
         let mut plan = match self.mcu {
             Mcu::G474 => self.design.to_pin_plan(target),
-            Mcu::H523 | Mcu::C5A3 => {
+            Mcu::H523 | Mcu::C5A3 | Mcu::G564 => {
                 let empty = H523Design::default();
                 let d = self.h523_designs.get(&self.mcu).unwrap_or(&empty);
                 d.to_pin_plan(target, self.package.raw())
@@ -499,7 +500,7 @@ impl PeriPlannerApp {
                 match self.active.mcu {
                     Mcu::G474 => ViewMode::Fabric,
                     Mcu::C531 => ViewMode::Converter,
-                    Mcu::H523 | Mcu::C5A3 => ViewMode::Peripherals,
+                    Mcu::H523 | Mcu::C5A3 | Mcu::G564 => ViewMode::Peripherals,
                 }
             };
         }
@@ -516,7 +517,7 @@ impl PeriPlannerApp {
         }
         match self.active.mcu {
             Mcu::G474 => DesignSnapshot::G474(self.active.design.clone()),
-            Mcu::H523 | Mcu::C5A3 => {
+            Mcu::H523 | Mcu::C5A3 | Mcu::G564 => {
                 DesignSnapshot::H523(self.active.h523_designs.get(&self.active.mcu).cloned().unwrap_or_default())
             }
             Mcu::C531 => DesignSnapshot::C531(self.active.c531_design.clone()),
@@ -624,7 +625,7 @@ impl PeriPlannerApp {
                     }
                 }
             }
-            Mcu::H523 | Mcu::C5A3 => {
+            Mcu::H523 | Mcu::C5A3 | Mcu::G564 => {
                 // Distinct DECLARED peripheral instances per kind (the intent;
                 // a declared use counts whether or not its roles are pinned yet).
                 let mut by_kind: BTreeMap<&'static str, BTreeSet<&str>> = BTreeMap::new();
@@ -663,7 +664,7 @@ impl PeriPlannerApp {
         match self.active.mcu {
             Mcu::G474 => self.active.design.requirements.len(),
             Mcu::C531 => self.active.c531_design.legs.len(),
-            Mcu::H523 | Mcu::C5A3 => {
+            Mcu::H523 | Mcu::C5A3 | Mcu::G564 => {
                 self.active.h523_designs.get(&self.active.mcu).map_or(0, |d| d.uses.len())
             }
         }
@@ -685,7 +686,7 @@ impl PeriPlannerApp {
                 seed_c531_into(&mut self.active.c531_design, &demands, &have);
                 ViewMode::Converter
             }
-            Mcu::H523 | Mcu::C5A3 => {
+            Mcu::H523 | Mcu::C5A3 | Mcu::G564 => {
                 let raw = self.active.package.descriptor().raw;
                 let d = self.active.h523_designs.entry(self.active.mcu).or_default();
                 seed_h523_into(d, raw, &demands, &have);
@@ -836,7 +837,7 @@ impl PeriPlannerApp {
                             ui.colored_label(YELLOW, format!("⚠ {} problem(s)", problems.len()));
                         }
                     }
-                    Mcu::H523 | Mcu::C5A3 => {
+                    Mcu::H523 | Mcu::C5A3 | Mcu::G564 => {
                         let empty = H523Design::new();
                         let d = self.h523(&empty);
                         let uses = d.uses.len();
@@ -1023,7 +1024,7 @@ impl PeriPlannerApp {
                                 ViewMode::Inventory | ViewMode::AfTable | ViewMode::Peripherals
                             )
                         {
-                            // H523 / C5A3 land on the generic Peripherals planner.
+                            // H523 / C5A3 / G564 land on the generic Peripherals planner.
                             self.view = ViewMode::Peripherals;
                         }
                     }
@@ -1081,7 +1082,7 @@ impl PeriPlannerApp {
                         ui.selectable_value(&mut self.view, ViewMode::Converter, "Converter");
                         ui.selectable_value(&mut self.view, ViewMode::Package, "Pin map");
                     }
-                    if self.active.mcu == Mcu::H523 || self.active.mcu == Mcu::C5A3 {
+                    if matches!(self.active.mcu, Mcu::H523 | Mcu::C5A3 | Mcu::G564) {
                         ui.selectable_value(&mut self.view, ViewMode::Peripherals, "Peripherals");
                         ui.selectable_value(&mut self.view, ViewMode::Package, "Pin map");
                     }
@@ -1104,7 +1105,7 @@ impl PeriPlannerApp {
                         let text = match self.active.mcu {
                             Mcu::G474 => self.active.design.export_summary(),
                             Mcu::C531 => self.active.c531_design.export_summary(self.active.package.name()),
-                            Mcu::H523 | Mcu::C5A3 => {
+                            Mcu::H523 | Mcu::C5A3 | Mcu::G564 => {
                                 let empty = H523Design::new();
                                 self.h523(&empty).export_summary(self.active.package.name())
                             }

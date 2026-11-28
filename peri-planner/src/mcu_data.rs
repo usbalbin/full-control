@@ -15,3 +15,6 @@ pub mod h523v;
 pub mod h523z;
 pub mod c5a3z;
 pub mod c531r;
+pub mod g564m;
+pub mod g564r;
+pub mod g564v;
