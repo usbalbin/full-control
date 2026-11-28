@@ -88,6 +88,27 @@ pub struct DqCurrentController<S: Scalar> {
     pi_q: PiController<S>,
     feedforward: bool,
     decoupling_l: S,
+    last: Option<LastStep<S>>,
+}
+
+/// Output of [`DqCurrentController::update_voltage`].
+#[derive(Debug, Clone, Copy)]
+pub struct DqVoltageOutput<S> {
+    /// Per-phase converter voltage command (a, b, c) \[V\], no zero-sequence, unclamped.
+    pub v_cmd: [S; 3],
+    pub i_d: S,
+    pub i_q: S,
+    pub pll: PllOutput<S>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LastStep<S> {
+    ff_dec_d: S,
+    ff_dec_q: S,
+    err_d: S,
+    err_q: S,
+    sin_t: S,
+    cos_t: S,
 }
 
 impl<S: Scalar> DqCurrentController<S> {
@@ -111,6 +132,7 @@ impl<S: Scalar> DqCurrentController<S> {
             pi_q: PiController::new(kp, ki, -half_range, half_range),
             feedforward: true,
             decoupling_l: S::ZERO,
+            last: None,
         }
     }
 
@@ -126,7 +148,7 @@ impl<S: Scalar> DqCurrentController<S> {
         self
     }
 
-    /// Update with measured 3-phase voltages and currents.
+    /// Update with measured 3-phase voltages and currents; 2-level duty output.
     ///
     /// - `v_a, v_b, v_c`: grid phase voltages (signed) \[V\]
     /// - `i_a, i_b, i_c`: phase currents (signed) \[A\]
@@ -148,25 +170,54 @@ impl<S: Scalar> DqCurrentController<S> {
         v_dc: S,
         dt: S,
     ) -> DqOutput<S> {
-        // Clarke: ABC → αβ
+        let v = self.update_voltage(v_a, v_b, v_c, i_a, i_b, i_c, i_d_ref, i_q_ref, dt);
+
+        // Duty cycles: duty = 0.5 + v_cmd / V_dc, clamped to [0, 1].
+        let half = S::from_f32(0.5);
+        let one = S::from_f32(1.0);
+        let inv_vdc = one / v_dc;
+        let duty = v.v_cmd.map(|v| (half + v * inv_vdc).clamp(S::ZERO, one));
+        self.set_applied_voltage(duty.map(|d| (d - half) * v_dc));
+
+        DqOutput {
+            duty_a: duty[0],
+            duty_b: duty[1],
+            duty_c: duty[2],
+            i_d: v.i_d,
+            i_q: v.i_q,
+            pll: v.pll,
+        }
+    }
+
+    /// Like [`update`](Self::update) but returns the unclamped per-phase voltage command, for
+    /// modulators with their own limits (zero-sequence injection, multilevel). Follow it with
+    /// [`set_applied_voltage`](Self::set_applied_voltage) for anti-windup.
+    #[inline(always)]
+    pub fn update_voltage(
+        &mut self,
+        v_a: S,
+        v_b: S,
+        v_c: S,
+        i_a: S,
+        i_b: S,
+        i_c: S,
+        i_d_ref: S,
+        i_q_ref: S,
+        dt: S,
+    ) -> DqVoltageOutput<S> {
         let (v_alpha, v_beta) = clarke(v_a, v_b, v_c);
         let (i_alpha, i_beta) = clarke(i_a, i_b, i_c);
 
-        // PLL: track grid angle
         let pll_out = self.pll.update(v_alpha, v_beta, dt);
         let (sin_t, cos_t) = (pll_out.sin_theta, pll_out.cos_theta);
-
-        // Park: αβ → dq
         let (i_d, i_q) = park(i_alpha, i_beta, sin_t, cos_t);
 
-        // PI controllers (error = reference − measured)
         let err_d = i_d_ref - i_d;
         let err_q = i_q_ref - i_q;
         let u_d = self.pi_d.update(err_d, dt);
         let u_q = self.pi_q.update(err_q, dt);
 
-        // Feedforward + cross-coupling terms, kept SEPARATE from the PI effort
-        // so we can back-calculate the realized PI output after the duty clamp.
+        // Feedforward + cross-coupling, kept separate from the PI effort for back-calculation.
         let mut ff_dec_d = S::ZERO;
         let mut ff_dec_q = S::ZERO;
         if self.feedforward {
@@ -180,46 +231,25 @@ impl<S: Scalar> DqCurrentController<S> {
             ff_dec_d = ff_dec_d + omega * l * i_q;
             ff_dec_q = ff_dec_q - omega * l * i_d;
         }
+        self.last = Some(LastStep { ff_dec_d, ff_dec_q, err_d, err_q, sin_t, cos_t });
 
         // Converter voltage command: v_conv = (feedforward + decoupling) − u.
-        let v_d_cmd = ff_dec_d - u_d;
-        let v_q_cmd = ff_dec_q - u_q;
+        let (v_alpha_cmd, v_beta_cmd) = inv_park(ff_dec_d - u_d, ff_dec_q - u_q, sin_t, cos_t);
+        let (va, vb, vc) = inv_clarke(v_alpha_cmd, v_beta_cmd);
 
-        // Inverse Park → αβ, inverse Clarke → per-phase modulation voltages.
-        let (v_alpha_cmd, v_beta_cmd) = inv_park(v_d_cmd, v_q_cmd, sin_t, cos_t);
-        let (v_a_cmd, v_b_cmd, v_c_cmd) = inv_clarke(v_alpha_cmd, v_beta_cmd);
+        DqVoltageOutput { v_cmd: [va, vb, vc], i_d, i_q, pll: pll_out }
+    }
 
-        // Duty cycles: duty = 0.5 + v_cmd / V_dc, clamped to [0, 1].
-        let half = S::from_f32(0.5);
-        let one = S::from_f32(1.0);
-        let inv_vdc = one / v_dc;
-        let duty_a = (half + v_a_cmd * inv_vdc).clamp(S::ZERO, one);
-        let duty_b = (half + v_b_cmd * inv_vdc).clamp(S::ZERO, one);
-        let duty_c = (half + v_c_cmd * inv_vdc).clamp(S::ZERO, one);
-
-        // Back-calculation anti-windup: recover the ACTUALLY-applied dq voltage
-        // from the clamped duties and unwind each integrator to the realized
-        // control effort. This ties anti-windup to the real [0, 1] duty limit
-        // (including the headroom the feedforward already consumes), not just
-        // the coarse PI clamp. When unsaturated it is a no-op (the transform
-        // round-trip recovers v_cmd exactly).
-        let v_a_app = (duty_a - half) * v_dc;
-        let v_b_app = (duty_b - half) * v_dc;
-        let v_c_app = (duty_c - half) * v_dc;
-        let (v_al_app, v_be_app) = clarke(v_a_app, v_b_app, v_c_app);
-        let (v_d_app, v_q_app) = park(v_al_app, v_be_app, sin_t, cos_t);
-        // v_*_app = ff_dec_* − u_*_realized  ⇒  u_*_realized = ff_dec_* − v_*_app.
-        self.pi_d.set_realized_output(ff_dec_d - v_d_app, err_d);
-        self.pi_q.set_realized_output(ff_dec_q - v_q_app, err_q);
-
-        DqOutput {
-            duty_a,
-            duty_b,
-            duty_c,
-            i_d,
-            i_q,
-            pll: pll_out,
-        }
+    /// Back-calculation anti-windup: unwind each integrator to the effort actually realized by
+    /// the voltages applied after the modulator's limits. Zero-sequence content is ignored.
+    /// A no-op when unsaturated, since the transform round-trip recovers the command exactly.
+    pub fn set_applied_voltage(&mut self, v_applied: [S; 3]) {
+        let Some(l) = self.last.take() else { return };
+        let (v_al, v_be) = clarke(v_applied[0], v_applied[1], v_applied[2]);
+        let (v_d, v_q) = park(v_al, v_be, l.sin_t, l.cos_t);
+        // v_app = ff_dec − u_realized  ⇒  u_realized = ff_dec − v_app.
+        self.pi_d.set_realized_output(l.ff_dec_d - v_d, l.err_d);
+        self.pi_q.set_realized_output(l.ff_dec_q - v_q, l.err_q);
     }
 
     /// Access the internal PLL.
@@ -230,8 +260,19 @@ impl<S: Scalar> DqCurrentController<S> {
     /// Reset all state (PLL + PI integrators).
     pub fn reset(&mut self) {
         self.pll.reset();
+        self.reset_current_loops();
+    }
+
+    /// Reset only the PI integrators; the PLL stays locked.
+    pub fn reset_current_loops(&mut self) {
         self.pi_d.reset();
         self.pi_q.reset();
+    }
+
+    /// Advance the PLL alone, e.g. while switching is off, so enabling starts phase-locked.
+    pub fn track_grid(&mut self, v_a: S, v_b: S, v_c: S, dt: S) -> PllOutput<S> {
+        let (v_alpha, v_beta) = clarke(v_a, v_b, v_c);
+        self.pll.update(v_alpha, v_beta, dt)
     }
 }
 
