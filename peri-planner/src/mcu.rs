@@ -316,6 +316,11 @@ pub struct ChipFabric {
     /// to a comparator input — amplified current-sense feeding the OCP comparator,
     /// no pin. Empty on families without OPAMP->COMP internal routing.
     pub opamp_to_comp: &'static [(u8, u8)],
+    /// (opamp_instance, adc_instance, vinp_channel): op-amp output on an internal
+    /// ADC channel. Empty where not modeled.
+    pub opamp_to_adc: &'static [(u8, u8, u8)],
+    /// (dac_instance, opamp_instance): DAC output on an op-amp non-inverting input.
+    pub dac_to_opamp: &'static [(u8, u8)],
     /// TIM/LPTIM/EXTI -> ADC/DAC trigger routing, `(trigger-signal, source-event)`
     /// in the verbatim metapac `RawTrigger` shape. Populated ONLY for families
     /// whose metapac drops interconnect triggers (C5 — extracted from CubeMX2);
@@ -365,6 +370,33 @@ impl ChipFabric {
             .iter()
             .filter(|&&(_, c)| c == comp)
             .map(|&(op, _)| op)
+            .collect()
+    }
+
+    /// HRTIM external-event inputs comparator `comp` can drive (table order).
+    pub fn eevs_for_comp(&self, comp: u8) -> Vec<u8> {
+        self.comp_to_eev
+            .iter()
+            .filter(|&&(c, _)| c == comp)
+            .map(|&(_, e)| e)
+            .collect()
+    }
+
+    /// HRTIM fault inputs comparator `comp` can drive (table order).
+    pub fn flts_for_comp(&self, comp: u8) -> Vec<u8> {
+        self.comp_to_flt
+            .iter()
+            .filter(|&&(c, _)| c == comp)
+            .map(|&(_, f)| f)
+            .collect()
+    }
+
+    /// Comparators that can drive HRTIM fault input `flt`.
+    pub fn comps_for_flt(&self, flt: u8) -> Vec<u8> {
+        self.comp_to_flt
+            .iter()
+            .filter(|&&(_, f)| f == flt)
+            .map(|&(c, _)| c)
             .collect()
     }
 }
@@ -429,6 +461,11 @@ const G474_HRTIM: HrtimFabric = HrtimFabric {
     sub_timer_count: 6, eev_count: 10, flt_count: 6, adc_trigger_count: 10,
 };
 
+/// RM0514 Table 410: 16 external-event inputs, 8 faults, 10 ADC triggers.
+const G5_HRTIM: HrtimFabric = HrtimFabric {
+    sub_timer_count: 6, eev_count: 16, flt_count: 8, adc_trigger_count: 10,
+};
+
 /// DS (STM32G564xx) 12-bit ADC characteristics: fast channels ADCx_IN[0..5].
 const G5_FAST_ADC: &[u8] = &[0, 1, 2, 3, 4, 5];
 
@@ -444,6 +481,8 @@ const G4_FABRIC: ChipFabric = ChipFabric {
     comp_to_tim_break: &[],
     comp_to_tim_ocref_clear: &[],
     opamp_to_comp: &[],
+    opamp_to_adc: &[],
+    dac_to_opamp: &[],
     // G4 metapac carries triggers natively → `crate::triggers` reads them direct.
     adc_dac_triggers: &[],
 };
@@ -460,8 +499,24 @@ const C5_FABRIC: ChipFabric = ChipFabric {
     comp_to_tim_break: crate::fabric_data_c5::C5_COMP_TO_TIM_BREAK,
     comp_to_tim_ocref_clear: crate::fabric_data_c5::C5_COMP_TO_TIM_OCREF_CLEAR,
     opamp_to_comp: crate::fabric_data_c5::C5_OPAMP_TO_COMP,
+    opamp_to_adc: &[],
+    dac_to_opamp: &[],
     // C5 metapac carries 0 triggers → supply them from CubeMX2 (D44F).
     adc_dac_triggers: crate::fabric_data_c5::C5_ADC_DAC_TRIGGERS,
+};
+
+/// The STM32G5 (die 44A) HRTIM + analog fabric, RM0514-cited (see `fabric_data_g5`).
+const G5_FABRIC: ChipFabric = ChipFabric {
+    dac_to_comp: crate::fabric_data_g5::G5_DAC_TO_COMP,
+    comp_to_eev: crate::fabric_data_g5::G5_COMP_TO_EEV,
+    comp_to_flt: crate::fabric_data_g5::G5_COMP_TO_FLT,
+    crossbar_to_adc_trigger: crate::fabric_data_g5::G5_CROSSBAR_TO_ADC_TRIGGER,
+    comp_to_tim_break: &[],
+    comp_to_tim_ocref_clear: &[],
+    opamp_to_comp: crate::fabric_data_g5::G5_OPAMP_TO_COMP,
+    opamp_to_adc: crate::fabric_data_g5::G5_OPAMP_TO_ADC,
+    dac_to_opamp: crate::fabric_data_g5::G5_DAC_TO_OPAMP,
+    adc_dac_triggers: crate::fabric_data_g5::G5_ADC_DAC_TRIGGERS,
 };
 
 /// Build the descriptor's `edges` (DAC->COMP) from a fabric's numeric table.
@@ -513,6 +568,9 @@ fn build_descriptor(pkg: Package) -> McuDescriptor {
                 dac.channels = 1;
                 dac.fast = dac.number >= 5;
             }
+            d.fabric = Some(&G5_FABRIC);
+            d.edges = dac_to_comp_edges(&G5_FABRIC);
+            d.hrtim = Some(&G5_HRTIM);
         }
         Mcu::C5A3 => {
             // Inventory-only for now: its analog fabric is not yet transcribed
@@ -949,6 +1007,8 @@ mod g5_support {
         assert_eq!(d.opamps.len(), 3);
         assert_eq!(d.adcs[0].fast_channels, &[0, 1, 2, 3, 4, 5]);
         assert!(d.comms.fdcan.contains(&1));
+        let h = d.hrtim.expect("G5 has HRTIM");
+        assert_eq!((h.eev_count, h.flt_count, h.adc_trigger_count), (16, 8, 10));
         // TIM26/27 classify as basic via the extractor's RM0514 ch. 43 fixup.
         assert!(
             d.timers
@@ -995,6 +1055,119 @@ mod g5_support {
             hr.pins.iter().all(|p| p.af.is_some()),
             "every HRTIM pin is a digital AF"
         );
+    }
+
+    /// RM0514 Table 416: FLT1..8 <- COMP2,4,6,1,3,5,7,8 — each fault has exactly one comparator.
+    #[test]
+    fn every_fault_input_reachable_from_a_comparator() {
+        let fab = Package::G564V.descriptor().fabric.expect("G5 fabric");
+        for (flt, comp) in [
+            (1, 2),
+            (2, 4),
+            (3, 6),
+            (4, 1),
+            (5, 3),
+            (6, 5),
+            (7, 7),
+            (8, 8),
+        ] {
+            assert_eq!(fab.comps_for_flt(flt), [comp], "FLT{flt}");
+        }
+        for c in 1..=8 {
+            assert_eq!(fab.flts_for_comp(c).len(), 1, "COMP{c}");
+        }
+    }
+
+    /// RM0514 Table 411 spot checks (hrtim_eevN inputs).
+    #[test]
+    fn comp_to_eev_spot_checks() {
+        let fab = Package::G564V.descriptor().fabric.unwrap();
+        assert_eq!(fab.eevs_for_comp(1), [4, 6, 15]);
+        assert_eq!(fab.eevs_for_comp(7), [5, 7, 10, 11]);
+        assert_eq!(fab.eevs_for_comp(8), [9, 12, 14]);
+        assert!(fab.comp_to_eev.iter().all(|&(_, e)| (1..=16).contains(&e)));
+    }
+
+    /// RM0514 Table 262 spot checks, and every routed instance exists on the part.
+    #[test]
+    fn dac_to_comp_and_instances_exist() {
+        let d = Package::G564V.descriptor();
+        let fab = d.fabric.unwrap();
+        assert_eq!(fab.dac_threshold_sources_for_comp(1), [(1, 1), (8, 1)]);
+        assert_eq!(
+            fab.dac_threshold_sources_for_comp(5),
+            [(5, 1), (2, 1), (10, 1)]
+        );
+        let has_dac = |n| d.dacs.iter().any(|x| x.number == n);
+        let has_comp = |n| d.comps.iter().any(|x| x.number == n);
+        let has_op = |n| d.opamps.iter().any(|x| x.number == n);
+        let has_adc = |n| d.adcs.iter().any(|x| x.number == n);
+        assert!(
+            fab.dac_to_comp
+                .iter()
+                .all(|&(a, _, c)| has_dac(a) && has_comp(c))
+        );
+        assert!(
+            fab.comp_to_eev
+                .iter()
+                .chain(fab.comp_to_flt)
+                .all(|&(c, _)| has_comp(c))
+        );
+        assert!(
+            fab.opamp_to_comp
+                .iter()
+                .all(|&(o, c)| has_op(o) && has_comp(c))
+        );
+        assert!(
+            fab.opamp_to_adc
+                .iter()
+                .all(|&(o, a, _)| has_op(o) && has_adc(a))
+        );
+        assert!(
+            fab.dac_to_opamp
+                .iter()
+                .all(|&(a, o)| has_dac(a) && has_op(o))
+        );
+        // RM0514 Table 261: OPAMP2 feeds COMP3/COMP4.
+        assert_eq!(fab.opamps_for_comp(4), [2]);
+        assert_eq!(d.edges.len(), fab.dac_to_comp.len());
+    }
+
+    /// RM0514 Table 226: all 10 HRTIM ADC triggers reach the regular and injected
+    /// sequencers. Table 250: HRTIM DAC reset/step triggers.
+    #[test]
+    fn hrtim_to_adc_and_dac_triggers() {
+        use crate::triggers::{TriggerTarget, routes};
+        let d = Package::G564V.descriptor();
+        let all = routes(d.raw, d.fabric.unwrap().adc_dac_triggers);
+        for n in 1..=10 {
+            let src = format!("HRTIM_ADC_TRG{n}");
+            for t in [TriggerTarget::AdcRegular, TriggerTarget::AdcInjected] {
+                assert!(
+                    all.iter().any(|r| r.target == t && r.source == src),
+                    "{src} -> {t:?}"
+                );
+            }
+        }
+        assert!(
+            all.iter()
+                .any(|r| r.target == TriggerTarget::Dac && r.source == "HRTIM_DAC_RESET_TRG6")
+        );
+        assert!(
+            all.iter()
+                .any(|r| r.target == TriggerTarget::DacStep && r.source == "HRTIM_DAC_STEP_TRG1")
+        );
+        // Every TIMx source exists on the part.
+        for r in &all {
+            if let Some(t) = r.source_peripheral.strip_prefix("TIM") {
+                let n: u8 = t.parse().unwrap();
+                assert!(
+                    d.timers.iter().any(|x| x.number == n),
+                    "{} not on G564",
+                    r.source
+                );
+            }
+        }
     }
 
     #[test]
